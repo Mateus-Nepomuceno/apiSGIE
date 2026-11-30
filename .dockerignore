@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.venv
+venv
+__pycache__
+*.py[cod]
+*.sqlite3
+staticfiles
+media
+.ruff_cache
+.pytest_cache
+.coverage
+htmlcov
+.mypy_cache
+.vscode
+.agents
