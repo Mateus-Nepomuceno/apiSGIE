@@ -8,3 +8,5 @@ PyJWT==2.14.0
 python-dotenv==1.2.3
 setuptools==75.6.0
 sqlparse==0.6.0
+
+psycopg2-binary==2.9.10
