@@ -33,6 +33,10 @@ class IsEventoOrganizadorOrReadOnly(BasePermission):
 
     @override
     def has_object_permission(self, request, view, obj: Evento):
+        # Administrators may manage every event, including private/draft events.
+        if request.user and request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser):
+            return True
+
         if (
             request.method in SAFE_METHODS
             and obj.visibilidade == VisibilidadeEvento.PUBLICO
@@ -46,9 +50,6 @@ class IsEventoOrganizadorOrReadOnly(BasePermission):
 
         if not (request.user and request.user.is_authenticated):
             return False
-
-        if request.method in SAFE_METHODS and (request.user.is_staff or request.user.is_superuser):
-            return True
 
         return bool(obj.usuario_representante_id == request.user.id or request.user.has_role(obj.id, Papel.ORGANIZADOR))
 
