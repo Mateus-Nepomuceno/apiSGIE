@@ -3,6 +3,7 @@
 import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
+import uuid
 
 
 class Migration(migrations.Migration):
@@ -18,7 +19,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Area",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "nome",
                     models.CharField(
@@ -52,7 +53,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Local",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "nome",
                     models.CharField(max_length=150, verbose_name="Nome do Local"),
@@ -102,7 +103,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Submissao",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "titulo",
                     models.CharField(
@@ -224,7 +225,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Avaliacao",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "status_parecer",
                     models.CharField(
@@ -293,7 +294,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Apresentacao",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "inicio",
                     models.DateTimeField(
@@ -344,7 +345,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="SubmissaoAutor",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "tipo_participacao",
                     models.CharField(
@@ -439,7 +440,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="SubmissaoVersao",
             fields=[
-                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 (
                     "numero_versao",
                     models.PositiveIntegerField(

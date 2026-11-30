@@ -4,6 +4,7 @@ import django.db.models.deletion
 import django.utils.timezone
 from django.conf import settings
 from django.db import migrations, models
+import uuid
 
 import usuarios.validators
 
@@ -20,7 +21,7 @@ class Migration(migrations.Migration):
             name='Usuario',
             fields=[
                 ('password', models.CharField(max_length=128, verbose_name='password')),
-                ('id', models.BigAutoField(primary_key=True, serialize=False)),
+                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 ('nome_completo', models.CharField(max_length=150, verbose_name='Nome Completo')),
                 ('email', models.EmailField(db_index=True, max_length=254, unique=True, verbose_name='E-mail')),
                 ('cpf', models.CharField(db_index=True, max_length=14, unique=True, validators=[usuarios.validators.validar_cpf], verbose_name='CPF')),
@@ -43,7 +44,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='PerfilOrganizador',
             fields=[
-                ('id', models.BigAutoField(primary_key=True, serialize=False)),
+                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 ('foto_de_perfil', models.ImageField(blank=True, null=True, upload_to='organizadores/fotos/', validators=[usuarios.validators.validar_extensao_imagem], verbose_name='Foto de Perfil')),
                 ('banner', models.ImageField(blank=True, null=True, upload_to='organizadores/banners/', validators=[usuarios.validators.validar_extensao_imagem], verbose_name='Banner Visual')),
                 ('bio_do_organizador', models.TextField(blank=True, max_length=1000, null=True, verbose_name='Mini-biografia do Organizador')),
@@ -59,7 +60,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='CodigoRecuperacao',
             fields=[
-                ('id', models.BigAutoField(primary_key=True, serialize=False)),
+                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 ('codigo', models.CharField(max_length=6, verbose_name='Código de Verificação')),
                 ('canal', models.CharField(default='EMAIL', max_length=20, verbose_name='Canal de Envio')),
                 ('criado_em', models.DateTimeField(auto_now_add=True, verbose_name='Criado em')),
@@ -76,7 +77,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='PapelContextual',
             fields=[
-                ('id', models.BigAutoField(primary_key=True, serialize=False)),
+                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
                 ('evento_id', models.PositiveBigIntegerField(verbose_name='ID do Evento')),
                 ('papel', models.CharField(choices=[('PARTICIPANTE', 'Participante'), ('AUTOR', 'Autor'), ('AVALIADOR', 'Avaliador'), ('ORGANIZADOR', 'Organizador'), ('PALESTRANTE', 'Palestrante'), ('VOLUNTARIO', 'Voluntário'), ('SUPORTE', 'Suporte')], default='PARTICIPANTE', max_length=20, verbose_name='Papel')),
                 ('ativo', models.BooleanField(default=True, verbose_name='Ativo')),
