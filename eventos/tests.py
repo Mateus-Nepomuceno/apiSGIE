@@ -30,6 +30,16 @@ class PermissoesEventoTestCase(APITestCase):
             password='SenhaSegura123!',
         )
 
+        self.admin = Usuario.objects.create_user(
+            email='admin@teste.com',
+            cpf='99988877766',
+            nome_completo='Admin',
+            data_nascimento=date(1980, 1, 1),
+            telefone='61966665555',
+            password='SenhaSegura123!',
+            is_staff=True,
+        )
+
         # 3. Evento criado pelo dono
         self.evento = Evento.objects.create(
             usuario_representante=self.dono,
@@ -85,3 +95,33 @@ class PermissoesEventoTestCase(APITestCase):
 
         self.evento.refresh_from_db()
         self.assertEqual(self.evento.status, StatusEvento.INSCRICOES_ABERTAS)
+
+    def test_admin_pode_gerenciar_evento_privado_em_rascunho(self):
+        self.evento.visibilidade = 'Privado'
+        self.evento.status = StatusEvento.RASCUNHO
+        self.evento.save()
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            f'/api/sgie/v1/eventos/{self.evento.id}/',
+            {'descricao': 'Descrição revisada pelo administrador.'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.evento.refresh_from_db()
+        self.assertEqual(self.evento.descricao, 'Descrição revisada pelo administrador.')
+
+    def test_admin_pode_finalizar_evento_privado(self):
+        self.evento.visibilidade = 'Privado'
+        self.evento.status = StatusEvento.RASCUNHO
+        self.evento.save()
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(
+            f'/api/sgie/v1/eventos/{self.evento.id}/finalizar/'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.evento.refresh_from_db()
+        self.assertEqual(self.evento.status, StatusEvento.FINALIZADO)
