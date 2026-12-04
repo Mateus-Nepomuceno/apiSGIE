@@ -261,11 +261,52 @@ class ServicoCobranca:
         lote: Optional[Lote] = None,
         dias_vencimento: int = 3,
     ) -> Cobranca:
+
+        if inscricao.status == 'lista_espera':
+            raise ValidationError(
+                _('Inscrições na lista de espera não podem gerar cobrança antes da liberação de uma vaga.')
+            )
+        
         """
         Cria a cobrança para a inscrição com status PENDENTE e valor calculado (Passos 3 a 5).
         """
         if inscricao.evento.e_gratuito:
-            raise ValidationError(_('Este evento é gratuito e não demanda geração de cobrança.'))
+            raise ValidationError(
+                _('Este evento é gratuito e não demanda geração de cobrança.')
+            )
+
+        cobranca_existente = Cobranca.objects.filter(
+            inscricao=inscricao,
+            status=StatusCobranca.PENDENTE,
+        ).first()
+
+        if cobranca_existente:
+            # Uma cobrança vencida pode ser substituída.
+            if cobranca_existente.esta_vencida:
+                cobranca_existente.status = StatusCobranca.EXPIRADA
+                cobranca_existente.save(update_fields=['status'])
+            else:
+                raise ValidationError(
+                    _('Esta inscrição já possui uma cobrança pendente.')
+                )
+            n
+        # A categoria de preço precisa pertencer ao evento da inscrição.
+        if categoria and categoria.evento_id != inscricao.evento_id:
+            raise ValidationError(
+                _('A categoria de preço selecionada não pertence ao evento da inscrição.')
+            )
+
+        # O lote precisa pertencer ao evento da inscrição.
+        if lote and lote.categoria_preco.evento_id != inscricao.evento_id:
+            raise ValidationError(
+                _('O lote selecionado não pertence ao evento da inscrição.')
+            )
+
+        # Quando categoria e lote forem informados, precisam estar relacionados.
+        if lote and categoria and lote.categoria_preco_id != categoria.id:
+            raise ValidationError(
+                _('O lote selecionado não pertence à categoria de preço informada.')
+            )
 
         # Determina o lote aplicável se não fornecido explicitamente
         if not lote and categoria:
@@ -378,6 +419,12 @@ class ServicoPagamento:
         """
         if cobranca.status == StatusCobranca.PAGA:
             raise ValidationError(_('Esta cobrança já foi quitada.'))
+        
+        if cobranca.inscricao.status == 'lista_espera':
+            raise ValidationError(
+                _('Não é possível processar o pagamento enquanto a inscrição estiver na lista de espera.')
+            )
+        
         if cobranca.esta_vencida:
             cobranca.status = StatusCobranca.EXPIRADA
             cobranca.save(update_fields=['status'])
