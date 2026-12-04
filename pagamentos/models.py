@@ -242,6 +242,13 @@ class Cobranca(ModeloUUID):
         verbose_name = _('Cobrança')
         verbose_name_plural = _('Cobranças')
         ordering = ['-criado_em']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['inscricao'],
+                condition=models.Q(status='PENDENTE'),
+                name='uniq_cobranca_pendente_por_inscricao',
+            ),
+        ]
 
     def __str__(self):
         return f'Cobrança #{self.id} - Inscrição #{self.inscricao_id} ({self.status})'

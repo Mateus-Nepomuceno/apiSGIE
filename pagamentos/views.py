@@ -1,7 +1,9 @@
 import logging
 from decimal import Decimal
 from typing import override
+import hmac
 
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
@@ -10,6 +12,13 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+
+from rest_framework.exceptions import ValidationError as DRFValidationError
+
+from pagamentos.services import ServicoCobranca
 
 from eventos.models import Evento
 from pagamentos.models import (
@@ -72,6 +81,28 @@ class CategoriaPrecoViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(evento_id=evento_id)
         return queryset
 
+        def _validar_permissao_evento(self, evento):
+            if not usuario_e_organizador_ou_admin(self.request.user, evento):
+                raise PermissionDenied(
+                    'Você não possui autorização para gerenciar '
+                    'categorias de preço deste evento.'
+                )
+
+        @override
+        def perform_create(self, serializer):
+            evento = serializer.validated_data['evento']
+            self._validar_permissao_evento(evento)
+            serializer.save()
+
+        @override
+        def perform_update(self, serializer):
+            evento = serializer.validated_data.get(
+                'evento',
+                serializer.instance.evento
+            )
+            self._validar_permissao_evento(evento)
+            serializer.save()
+
 
 class LoteViewSet(viewsets.ModelViewSet):
     """
@@ -93,6 +124,30 @@ class LoteViewSet(viewsets.ModelViewSet):
         if evento_id:
             queryset = queryset.filter(categoria_preco__evento_id=evento_id)
         return queryset
+
+        def _validar_permissao_categoria(self, categoria):
+            evento = categoria.evento
+
+            if not usuario_e_organizador_ou_admin(self.request.user, evento):
+                raise PermissionDenied(
+                    'Você não possui autorização para gerenciar '
+                    'lotes deste evento.'
+                )
+
+        @override
+        def perform_create(self, serializer):
+            categoria = serializer.validated_data['categoria_preco']
+            self._validar_permissao_categoria(categoria)
+            serializer.save()
+
+        @override
+        def perform_update(self, serializer):
+            categoria = serializer.validated_data.get(
+                'categoria_preco',
+                serializer.instance.categoria_preco
+            )
+            self._validar_permissao_categoria(categoria)
+            serializer.save()
 
 
 class CobrancaViewSet(viewsets.ModelViewSet):
@@ -118,32 +173,59 @@ class CobrancaViewSet(viewsets.ModelViewSet):
         return Cobranca.objects.filter(Q(inscricao__usuario=user) | Q(inscricao__evento__usuario_representante=user) | Q(inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('inscricao__evento', 'inscricao__usuario', 'lote', 'isencao')
 
     @override
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
-        """Emite uma nova cobrança para uma inscrição (UC12)."""
-        serializer = CriarCobrancaInputSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        serializer = self.get_serializer(data=request.data)
 
-        inscricao = serializer.validated_data['inscricao']
-        lote = serializer.validated_data.get('lote')
-        categoria = serializer.validated_data.get('categoria')
-        dias_vencimento = serializer.validated_data.get('dias_vencimento', 3)
+        if serializer.is_valid():
+            evento = serializer.validated_data['evento']
 
-        # Validação de permissão: participante pode gerar para si mesmo, organizador para o evento
-        if inscricao.usuario_id != request.user.id and not usuario_e_organizador_ou_admin(request.user, inscricao.evento):
-            raise PermissionDenied('Você não possui autorização para gerar cobrança para esta inscrição.')
+            inscricoes_ocupadas = Inscricao.objects.filter(
+                evento=evento,
+                status__in=['confirmada', 'pendente_pagamento'],
+            ).count()
 
-        try:
-            cobranca = ServicoCobranca.gerar_cobranca(
-                inscricao=inscricao,
-                categoria=categoria,
-                lote=lote,
-                dias_vencimento=dias_vencimento,
+            status_inscricao = 'confirmada'
+
+            if inscricoes_ocupadas >= evento.capacidade:
+                status_inscricao = 'lista_espera'
+            elif not evento.e_gratuito:
+                status_inscricao = 'pendente_pagamento'
+
+            inscricao = serializer.save(
+                usuario=request.user,
+                status=status_inscricao,
             )
-        except DjangoValidationError as e:
-            raise ValidationError(e.message if hasattr(e, 'message') else str(e))
 
-        output_serializer = CobrancaSerializer(cobranca)
-        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+            cobranca = None
+
+            # Gera automaticamente a cobrança para eventos pagos.
+            if status_inscricao == 'pendente_pagamento':
+                try:
+                    cobranca = ServicoCobranca.gerar_cobranca(
+                        inscricao=inscricao,
+                    )
+                except DjangoValidationError as exc:
+                    raise DRFValidationError({
+                        'cobranca': exc.messages,
+                    }) from exc
+
+            resposta = {
+                'mensagem': 'Inscrição processada com sucesso.',
+                'status': inscricao.status,
+                'inscricao_id': inscricao.id,
+                'cobranca_id': cobranca.id if cobranca else None,
+            }
+
+            return Response(
+                resposta,
+                status=status.HTTP_201_CREATED,
+            )
+
+        return Response(
+            serializer.errors,
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     @action(detail=True, methods=['post'], url_path='pagar')
     def pagar(self, request, pk=None):
@@ -328,12 +410,40 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
 class WebhookPagamentoView(APIView):
     """
     Endpoint para recepção de webhooks do Gateway/PSP.
+    A autenticação é feita por segredo compartilhado.
     """
 
     permission_classes = [permissions.AllowAny]
 
     @override
     def post(self, request, *args, **kwargs):
+        segredo_configurado = getattr(settings, 'WEBHOOK_SECRET', '')
+
+        # Impede o processamento caso o segredo não esteja configurado.
+        if not segredo_configurado:
+            logger.error(
+                'Webhook de pagamento recusado: segredo não configurado.'
+            )
+            return Response(
+                {'erro': 'Webhook não está configurado no servidor.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        segredo_recebido = request.headers.get('X-Webhook-Secret', '')
+
+        # Compara os segredos sem comparação simples de strings.
+        if not hmac.compare_digest(
+            segredo_recebido,
+            segredo_configurado,
+        ):
+            logger.warning(
+                'Webhook de pagamento recusado: autenticação inválida.'
+            )
+            return Response(
+                {'erro': 'Autenticação do webhook inválida.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = WebhookPagamentoSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -348,7 +458,10 @@ class WebhookPagamentoView(APIView):
                 detalhes=detalhes,
             )
         except DjangoValidationError as e:
-            return Response({'erro': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'erro': str(e)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         return Response(
             {
@@ -358,8 +471,7 @@ class WebhookPagamentoView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-
-
+    
 class RelatorioFinanceiroEventoView(APIView):
     """
     Geração de relatório e métricas financeiras do evento (UC3).
