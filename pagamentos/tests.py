@@ -7,6 +7,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
+from django.test import TestCase, override_settings
 
 from eventos.models import CategoriaEvento, Evento, Modalidade, StatusEvento
 from inscricao.models import Inscricao
@@ -410,6 +411,45 @@ class PagamentosServiceTests(TestCase):
         self.assertTrue(bool(pagamento.qr_code_pix))
         self.assertTrue(pagamento.transacao_id.startswith('SIM-'))
 
+    def test_nao_gera_cobranca_para_inscricao_em_lista_de_espera(self):
+      self.inscricao.status = 'lista_espera'
+      self.inscricao.save(update_fields=['status'])
+
+      quantidade_inicial = Cobranca.objects.count()
+
+      with self.assertRaises(ValidationError):
+          ServicoCobranca.gerar_cobranca(
+              inscricao=self.inscricao,
+              lote=self.lote,
+          )
+
+      self.assertEqual(
+          Cobranca.objects.count(),
+          quantidade_inicial,
+      )
+
+      def test_nao_processa_pagamento_de_inscricao_em_lista_de_espera(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        self.inscricao.status = 'lista_espera'
+        self.inscricao.save(update_fields=['status'])
+
+        quantidade_inicial = Pagamento.objects.count()
+
+        with self.assertRaises(ValidationError):
+            self.servico_pagamento.processar_pagamento(
+                cobranca=cobranca,
+                metodo_pagamento=MetodoPagamento.PIX,
+            )
+
+        self.assertEqual(
+            Pagamento.objects.count(),
+            quantidade_inicial,
+        )
+
     def test_processar_pagamento_cartao_aprovado(self):
         cobranca = ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
@@ -527,6 +567,31 @@ class PagamentosServiceTests(TestCase):
                 solicitado_por=self.participante,
             )
 
+        def test_nao_permite_duas_cobrancas_pendentes_para_mesma_inscricao(self):
+        primeira_cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        quantidade_inicial = Cobranca.objects.filter(
+            inscricao=self.inscricao,
+            status=StatusCobranca.PENDENTE,
+        ).count()
+
+        with self.assertRaises(ValidationError):
+            ServicoCobranca.gerar_cobranca(
+                inscricao=self.inscricao,
+                lote=self.lote,
+            )
+
+        quantidade_final = Cobranca.objects.filter(
+            inscricao=self.inscricao,
+            status=StatusCobranca.PENDENTE,
+        ).count()
+
+        self.assertEqual(quantidade_inicial, 1)
+        self.assertEqual(quantidade_final, 1)
+
 
 class PagamentosAPITests(TestCase):
     def setUp(self):
@@ -581,6 +646,98 @@ class PagamentosAPITests(TestCase):
             data_inicio=agora - timedelta(days=1),
             data_fim=agora + timedelta(days=5),
         )
+
+        def test_participante_nao_pode_criar_categoria_preco(self):
+           self.client.force_authenticate(user=self.participante)
+
+           response = self.client.post(
+               '/api/sgie/v1/categorias-preco/',
+               {
+                   'evento': self.evento.id,
+                   'nome': 'Categoria Indevida',
+               },
+               format='json',
+           )
+
+           self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+           self.assertFalse(
+               CategoriaPreco.objects.filter(
+                   evento=self.evento,
+                   nome='Categoria Indevida',
+               ).exists()
+           )    
+
+        def test_participante_nao_pode_criar_lote(self):
+            self.client.force_authenticate(user=self.participante)
+
+            agora = timezone.now()
+
+            response = self.client.post(
+                '/api/sgie/v1/lotes/',
+                {
+                    'categoria_preco': self.categoria.id,
+                    'nome': 'Lote Indevido',
+                    'numero': 2,
+                    'preco': '20.00',
+                    'quantidade_total': 10,
+                    'data_inicio': (
+                        agora - timedelta(days=1)
+                    ).isoformat(),
+                    'data_fim': (
+                        agora + timedelta(days=5)
+                    ).isoformat(),
+                },
+                format='json',
+            )
+
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+            self.assertFalse(
+                Lote.objects.filter(
+                    categoria_preco=self.categoria,
+                    nome='Lote Indevido',
+                ).exists()
+            )
+
+        def test_organizador_nao_pode_transferir_categoria_para_evento_alheio(self):
+            outro_organizador = Usuario.objects.create_user(
+                email='outro.organizador@evento.com',
+                cpf='12345678901',
+                nome_completo='Outro Organizador',
+                data_nascimento=date(1990, 1, 1),
+                telefone='(71) 97777-0000',
+                password='SenhaSegura@123',
+            )
+
+            outro_evento = Evento.objects.create(
+                nome='Outro Evento De Tecnologia',
+                descricao='Evento de teste.',
+                usuario_representante=outro_organizador,
+                data=(timezone.now() + timedelta(days=15)).date(),
+                hora_inicio=time(14, 0),
+                hora_fim=time(18, 0),
+                local='Auditório Secundário',
+                capacidade=100,
+                modalidade=Modalidade.PRESENCIAL,
+                categoria=CategoriaEvento.SEMINARIO,
+                status=StatusEvento.INSCRICOES_ABERTAS,
+                e_gratuito=False,
+                preco=Decimal('100.00'),
+            )
+
+            self.client.force_authenticate(user=self.organizador)
+
+            response = self.client.patch(
+                f'/api/sgie/v1/categorias-preco/{self.categoria.id}/',
+                {'evento': outro_evento.id},
+                format='json',
+            )
+
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+            self.categoria.refresh_from_db()
+            self.assertEqual(self.categoria.evento_id, self.evento.id)
 
     def test_gerenciar_categoria_preco_e_lote_endpoints(self):
         self.client.force_authenticate(user=self.organizador)
@@ -696,19 +853,22 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(resp_ok.data['status'], 'PAGA')
         self.assertEqual(resp_ok.data['valor_final'], '0.00')
 
+    @override_settings(WEBHOOK_SECRET='segredo-teste-sgie')
     def test_webhook_pagamento_endpoint(self):
         cobranca = ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
             lote=self.lote,
         )
+
         pagamento = ServicoPagamento().processar_pagamento(
             cobranca=cobranca,
             metodo_pagamento=MetodoPagamento.PIX,
         )
+
         self.assertEqual(pagamento.status, 'PROCESSANDO')
 
-        # Disparo não autenticado simulando servidor PSP
         self.client.force_authenticate(user=None)
+
         resp_webhook = self.client.post(
             '/api/sgie/v1/pagamentos/webhook/',
             {
@@ -717,12 +877,75 @@ class PagamentosAPITests(TestCase):
                 'detalhes': {'webhook': 'simulado'},
             },
             format='json',
+            HTTP_X_WEBHOOK_SECRET='segredo-teste-sgie',
         )
-        self.assertEqual(resp_webhook.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp_webhook.data['pagamento_status'], 'APROVADO')
+
+        self.assertEqual(
+            resp_webhook.status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            resp_webhook.data['pagamento_status'],
+            'APROVADO',
+        )
 
         self.inscricao.refresh_from_db()
         self.assertEqual(self.inscricao.status, 'confirmada')
+
+    @override_settings(WEBHOOK_SECRET='segredo-teste-sgie')
+    def test_webhook_recusa_segredo_invalido(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = ServicoPagamento().processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.PIX,
+        )
+
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            '/api/sgie/v1/pagamentos/webhook/',
+            {
+                'transacao_id': pagamento.transacao_id,
+                'status': StatusPagamento.APROVADO,
+                'detalhes': {},
+            },
+            format='json',
+            HTTP_X_WEBHOOK_SECRET='segredo-incorreto',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        pagamento.refresh_from_db()
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.PROCESSANDO,
+        )
+
+        self.inscricao.refresh_from_db()
+        self.assertEqual(
+            self.inscricao.status,
+            'pendente_pagamento',
+        )
+
+    @override_settings(WEBHOOK_SECRET='')
+    def test_webhook_recusa_quando_segredo_nao_configurado(self):
+        response = self.client.post(
+            '/api/sgie/v1/pagamentos/webhook/',
+            {},
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
 
     def test_validar_certificado_publico_endpoint(self):
         certificado = Certificado.objects.create(
@@ -765,6 +988,108 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(Decimal(str(resp_org.data['total_arrecadado_bruto'])), Decimal('80.00'))
         self.assertEqual(Decimal(str(resp_org.data['total_liquido'])), Decimal('80.00'))
 
+    def test_nao_permite_cobranca_com_lote_de_outro_evento(self):
+        outro_evento = Evento.objects.create(
+            nome='Outro Evento de Tecnologia',
+            descricao='Evento para teste de isolamento.',
+            usuario_representante=self.organizador,
+            data=(timezone.now() + timedelta(days=20)).date(),
+            hora_inicio=time(14, 0),
+            hora_fim=time(18, 0),
+            local='Auditório Secundário',
+            capacidade=100,
+            modalidade=Modalidade.PRESENCIAL,
+            categoria=CategoriaEvento.SEMINARIO,
+            status=StatusEvento.INSCRICOES_ABERTAS,
+            e_gratuito=False,
+            preco=Decimal('100.00'),
+        )
+
+        outra_categoria = CategoriaPreco.objects.create(
+            evento=outro_evento,
+            nome='Categoria de Outro Evento',
+        )
+
+        agora = timezone.now()
+
+        outro_lote = Lote.objects.create(
+            categoria_preco=outra_categoria,
+            nome='Lote de Outro Evento',
+            preco=Decimal('150.00'),
+            quantidade_total=20,
+            data_inicio=agora - timedelta(days=1),
+            data_fim=agora + timedelta(days=5),
+        )
+
+        quantidade_inicial = Cobranca.objects.count()
+
+        with self.assertRaises(DjangoValidationError):
+            ServicoCobranca.gerar_cobranca(
+                inscricao=self.inscricao,
+                lote=outro_lote,
+            )
+
+        self.assertEqual(Cobranca.objects.count(), quantidade_inicial)
+
+    def test_criacao_inscricao_paga_gera_cobranca_automaticamente(self):
+        novo_evento = Evento.objects.create(
+            nome='Workshop De Inteligencia Artificial',
+            descricao='Evento para testar geração automática de cobrança.',
+            usuario_representante=self.organizador,
+            data=(timezone.now() + timedelta(days=20)).date(),
+            hora_inicio=time(14, 0),
+            hora_fim=time(18, 0),
+            local='Auditório Secundário',
+            capacidade=50,
+            modalidade=Modalidade.PRESENCIAL,
+            categoria=CategoriaEvento.WORKSHOP,
+            status=StatusEvento.INSCRICOES_ABERTAS,
+            e_gratuito=False,
+            preco=Decimal('120.00'),
+        )
+
+        self.client.force_authenticate(user=self.participante)
+
+        resposta = self.client.post(
+            '/api/sgie/v1/inscricoes/',
+            {
+                'evento': novo_evento.id,
+            },
+            format='json',
+        )
+
+        self.assertEqual(
+            resposta.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+        inscricao_id = resposta.data['inscricao_id']
+
+        inscricao = Inscricao.objects.get(id=inscricao_id)
+
+        cobranca = Cobranca.objects.get(
+            inscricao=inscricao,
+        )
+
+        self.assertEqual(
+            inscricao.status,
+            'pendente_pagamento',
+        )
+
+        self.assertEqual(
+            cobranca.status,
+            StatusCobranca.PENDENTE,
+        )
+
+        self.assertEqual(
+            cobranca.valor_original,
+            Decimal('120.00'),
+        )
+
+        self.assertEqual(
+            resposta.data['cobranca_id'],
+            cobranca.id,
+        )
 
 class PagamentosValidatorsTests(TestCase):
     """
