@@ -1,47 +1,37 @@
+import csv
+import hmac
 import logging
 from decimal import Decimal
-from typing import override
-import hmac
-import csv
 from io import BytesIO
-from django.http import FileResponse
-
-from django.http import HttpResponse
-from openpyxl import Workbook
+from typing import override
+from xml.sax.saxutils import escape
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import Count, Q, Sum
-from django.shortcuts import get_object_or_404
-from rest_framework import permissions, status, viewsets
-from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
-from rest_framework.response import Response
-from rest_framework.views import APIView
 from django.core.files.base import ContentFile
+from django.db import transaction
+from django.db.models import Count, Q, Sum
+from django.http import FileResponse, HttpResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
-
+from openpyxl import Workbook
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate,
     Paragraph,
+    SimpleDocTemplate,
     Spacer,
-    Table,
-    TableStyle,
 )
-
-from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
-
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.exceptions import ValidationError as DRFValidationError
-
-from pagamentos.services import ServicoCobranca
-
-from .permissions import usuario_e_organizador_ou_admin
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from eventos.models import Evento
 from pagamentos.models import (
@@ -84,7 +74,6 @@ def get_eventos_organizados_ids(user) -> list[int]:
     if not user or not user.is_authenticated:
         return []
     return list(user.papeis_contextuais.filter(papel=Papel.ORGANIZADOR, ativo=True).values_list('evento_id', flat=True))
-
 
 
 class CategoriaPrecoViewSet(viewsets.ModelViewSet):
@@ -130,7 +119,6 @@ class CategoriaPrecoViewSet(viewsets.ModelViewSet):
         )
         self._validar_permissao_evento(evento)
         serializer.save()
-
 
 
 class LoteViewSet(viewsets.ModelViewSet):
@@ -215,56 +203,48 @@ class CobrancaViewSet(viewsets.ModelViewSet):
     @override
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
+        input_serializer = CriarCobrancaInputSerializer(
+            data=request.data,
+        )
+        input_serializer.is_valid(raise_exception=True)
 
-        if serializer.is_valid():
-            evento = serializer.validated_data['evento']
+        dados = input_serializer.validated_data
+        inscricao = dados['inscricao']
+        lote = dados.get('lote')
+        categoria = dados.get('categoria')
+        dias_vencimento = dados['dias_vencimento']
 
-            inscricoes_ocupadas = Inscricao.objects.filter(
-                evento=evento,
-                status__in=['confirmada', 'pendente_pagamento'],
-            ).count()
-
-            status_inscricao = 'confirmada'
-
-            if inscricoes_ocupadas >= evento.capacidade:
-                status_inscricao = 'lista_espera'
-            elif not evento.e_gratuito:
-                status_inscricao = 'pendente_pagamento'
-
-            inscricao = serializer.save(
-                usuario=request.user,
-                status=status_inscricao,
-            )
-
-            cobranca = None
-
-            # Gera automaticamente a cobrança para eventos pagos.
-            if status_inscricao == 'pendente_pagamento':
-                try:
-                    cobranca = ServicoCobranca.gerar_cobranca(
-                        inscricao=inscricao,
-                    )
-                except DjangoValidationError as exc:
-                    raise DRFValidationError({
-                        'cobranca': exc.messages,
-                    }) from exc
-
-            resposta = {
-                'mensagem': 'Inscrição processada com sucesso.',
-                'status': inscricao.status,
-                'inscricao_id': inscricao.id,
-                'cobranca_id': cobranca.id if cobranca else None,
+        # Verifica se o usuário pode emitir cobrança para esta inscrição.
+        if not (
+            request.user.is_staff
+            or request.user.is_superuser
+            or request.user.id in {
+                inscricao.usuario_id,
+                inscricao.evento.usuario_representante_id,
             }
-
-            return Response(
-                resposta,
-                status=status.HTTP_201_CREATED,
+            or inscricao.evento_id in get_eventos_organizados_ids(request.user)
+        ):
+            raise PermissionDenied(
+                'Você não tem permissão para emitir esta cobrança.'
             )
+
+        try:
+            cobranca = ServicoCobranca.gerar_cobranca(
+                inscricao=inscricao,
+                categoria=categoria,
+                lote=lote,
+                dias_vencimento=dias_vencimento,
+            )
+        except DjangoValidationError as exc:
+            raise DRFValidationError({
+                'cobranca': exc.messages,
+            }) from exc
+
+        output_serializer = CobrancaSerializer(cobranca)
 
         return Response(
-            serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST,
+            output_serializer.data,
+            status=status.HTTP_201_CREATED,
         )
 
     @action(detail=True, methods=['post'], url_path='pagar')
@@ -400,8 +380,8 @@ class ReembolsoViewSet(viewsets.ReadOnlyModelViewSet):
         org_eventos_ids = get_eventos_organizados_ids(user)
         return Reembolso.objects.filter(Q(solicitado_por=user) | Q(pagamento__cobranca__inscricao__evento__usuario_representante=user) | Q(pagamento__cobranca__inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('pagamento__cobranca__inscricao')
 
-
-    def _validar_permissao_analise(self, request, reembolso):
+    @staticmethod
+    def _validar_permissao_analise(request, reembolso):
         """
         Somente administradores e organizadores do evento
         podem analisar solicitações de reembolso.
@@ -513,7 +493,6 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
         org_eventos_ids = get_eventos_organizados_ids(user)
         return Certificado.objects.filter((Q(inscricao__usuario=user) & Q(disponivel=True)) | Q(inscricao__evento__usuario_representante=user) | Q(inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('inscricao__evento', 'inscricao__usuario')
 
-    
     @action(
         detail=True,
         methods=['post'],
@@ -544,7 +523,6 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
         data_emissao = timezone.localtime(certificado.emitido_em)
 
         # Evita que caracteres especiais sejam interpretados como marcação HTML.
-        from xml.sax.saxutils import escape
 
         buffer = BytesIO()
 
@@ -647,7 +625,6 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-
     @action(
         detail=True,
         methods=['get'],
@@ -693,7 +670,12 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
 
         return response
 
-
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path=r'validar/(?P<codigo>[^/.]+)',
+        permission_classes=[AllowAny],
+    )
     def validar(self, request, codigo=None):
         """
         Validação pública de autenticidade de um certificado via código hash.
@@ -778,7 +760,7 @@ class WebhookPagamentoView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-    
+
 
 class RelatorioFinanceiroEventoView(APIView):
     """
@@ -800,7 +782,7 @@ class RelatorioFinanceiroEventoView(APIView):
 
         formato = request.query_params.get('formato', 'json').lower()
 
-        if formato not in ('json', 'csv', 'xlsx'):
+        if formato not in {'json', 'csv', 'xlsx'}:
             raise ValidationError({
                 'formato': 'Formato inválido. Utilize json, csv ou xlsx.'
             })
@@ -825,97 +807,22 @@ class RelatorioFinanceiroEventoView(APIView):
             pagamento__cobranca__inscricao__evento=evento
         )
 
-        pagamentos_confirmados = pagamentos.filter(
-            status__in=[
-                StatusPagamento.APROVADO,
-                StatusPagamento.PARCIALMENTE_REEMBOLSADO,
-                StatusPagamento.REEMBOLSADO,
-            ]
-        )
-
-        total_arrecadado = (
-            pagamentos_confirmados.aggregate(total=Sum('valor'))['total']
-            or Decimal('0.00')
-        )
-
-        total_pendente = (
-            cobrancas.filter(
-                status=StatusCobranca.PENDENTE
-            ).aggregate(total=Sum('valor_final'))['total']
-            or Decimal('0.00')
-        )
-
-        total_reembolsado = (
-            reembolsos.filter(
-                status=StatusReembolso.CONCLUIDO
-            ).aggregate(total=Sum('valor'))['total']
-            or Decimal('0.00')
-        )
-
-        total_liquido = total_arrecadado - total_reembolsado
-
-        distribuicao_metodos = list(
-            pagamentos_confirmados.values('metodo').annotate(
-                quantidade=Count('id'),
-                total=Sum('valor'),
+        dados_relatorio, pagamentos_confirmados = (
+            self._montar_dados_relatorio(
+                evento,
+                cobrancas,
+                pagamentos,
+                reembolsos,
             )
         )
-
-        vendas_por_lote = list(
-            cobrancas.filter(
-                status=StatusCobranca.PAGA,
-                lote__isnull=False,
-            ).values(
-                'lote__nome',
-                'lote__numero',
-            ).annotate(
-                quantidade=Count('id'),
-                total=Sum('valor_final'),
-            )
-        )
-
-        dados_relatorio = {
-            'evento_id': evento.id,
-            'evento_nome': evento.nome,
-            'total_arrecadado_bruto': total_arrecadado,
-            'total_reembolsado': total_reembolsado,
-            'total_liquido': total_liquido,
-            'total_pendente': total_pendente,
-            'total_cobrancas': cobrancas.count(),
-            'distribuicao_metodos': distribuicao_metodos,
-            'vendas_por_lote': vendas_por_lote,
-        }
 
         if formato == 'json':
             return Response(dados_relatorio)
 
-        linhas = []
-
-        for pagamento in pagamentos_confirmados.order_by('data_criacao'):
-            reembolso = getattr(pagamento, 'reembolso', None)
-
-            valor_reembolsado = (
-                reembolso.valor
-                if reembolso and reembolso.status == StatusReembolso.CONCLUIDO
-                else Decimal('0.00')
-            )
-
-            cobranca = pagamento.cobranca
-            inscricao = cobranca.inscricao
-
-            linhas.append({
-                'id_pagamento': str(pagamento.id),
-                'id_cobranca': str(cobranca.id),
-                'participante': inscricao.usuario.nome_completo,
-                'evento': evento.nome,
-                'lote': cobranca.lote.nome if cobranca.lote else '',
-                'valor_pago': pagamento.valor,
-                'metodo': pagamento.metodo,
-                'status': pagamento.status,
-                'data_pagamento': pagamento.data_pagamento,
-                'valor_reembolsado': valor_reembolsado,
-                'valor_liquido': pagamento.valor - valor_reembolsado,
-            })
+        linhas = self._montar_linhas_relatorio(
+            evento,
+            pagamentos_confirmados,
+        )
 
         cabecalhos = [
             'ID do pagamento',
@@ -946,24 +853,137 @@ class RelatorioFinanceiroEventoView(APIView):
         ]
 
         if formato == 'csv':
-            response = HttpResponse(
-                content_type='text/csv; charset=utf-8-sig'
+            return self._exportar_csv(
+                evento,
+                linhas,
+                cabecalhos,
+                campos,
             )
-            response['Content-Disposition'] = (
-                f'attachment; filename="relatorio_financeiro_evento_{evento.id}.csv"'
+
+        return self._exportar_xlsx(
+            evento,
+            linhas,
+            cabecalhos,
+            campos,
+        )
+
+    @staticmethod
+    def _montar_dados_relatorio(evento, cobrancas, pagamentos, reembolsos):
+        pagamentos_confirmados = pagamentos.filter(
+            status__in=[
+                StatusPagamento.APROVADO,
+                StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+                StatusPagamento.REEMBOLSADO,
+            ]
+        )
+
+        total_arrecadado = (
+            pagamentos_confirmados.aggregate(total=Sum('valor'))['total']
+            or Decimal('0.00')
+        )
+
+        total_pendente = (
+            cobrancas.filter(
+                status=StatusCobranca.PENDENTE
+            ).aggregate(total=Sum('valor_final'))['total']
+            or Decimal('0.00')
+        )
+
+        total_reembolsado = (
+            reembolsos.filter(
+                status=StatusReembolso.CONCLUIDO
+            ).aggregate(total=Sum('valor'))['total']
+            or Decimal('0.00')
+        )
+
+        distribuicao_metodos = list(
+            pagamentos_confirmados.values('metodo').annotate(
+                quantidade=Count('id'),
+                total=Sum('valor'),
+            )
+        )
+
+        vendas_por_lote = list(
+            cobrancas.filter(
+                status=StatusCobranca.PAGA,
+                lote__isnull=False,
+            ).values(
+                'lote__nome',
+                'lote__numero',
+            ).annotate(
+                quantidade=Count('id'),
+                total=Sum('valor_final'),
+            )
+        )
+
+        dados_relatorio = {
+            'evento_id': evento.id,
+            'evento_nome': evento.nome,
+            'total_arrecadado_bruto': total_arrecadado,
+            'total_reembolsado': total_reembolsado,
+            'total_liquido': total_arrecadado - total_reembolsado,
+            'total_pendente': total_pendente,
+            'total_cobrancas': cobrancas.count(),
+            'distribuicao_metodos': distribuicao_metodos,
+            'vendas_por_lote': vendas_por_lote,
+        }
+
+        return dados_relatorio, pagamentos_confirmados
+
+    @staticmethod
+    def _montar_linhas_relatorio(evento, pagamentos_confirmados):
+        linhas = []
+
+        for pagamento in pagamentos_confirmados.order_by('data_criacao'):
+            reembolso = getattr(pagamento, 'reembolso', None)
+
+            valor_reembolsado = (
+                reembolso.valor
+                if reembolso and reembolso.status == StatusReembolso.CONCLUIDO
+                else Decimal('0.00')
             )
 
-            writer = csv.writer(response, delimiter=';')
-            writer.writerow(cabecalhos)
+            cobranca = pagamento.cobranca
+            inscricao = cobranca.inscricao
 
-            for linha in linhas:
-                writer.writerow([
-                    linha[campo] if linha[campo] is not None else ''
-                    for campo in campos
-                ])
+            linhas.append({
+                'id_pagamento': str(pagamento.id),
+                'id_cobranca': str(cobranca.id),
+                'participante': inscricao.usuario.nome_completo,
+                'evento': evento.nome,
+                'lote': cobranca.lote.nome if cobranca.lote else '',
+                'valor_pago': pagamento.valor,
+                'metodo': pagamento.metodo,
+                'status': pagamento.status,
+                'data_pagamento': pagamento.data_pagamento,
+                'valor_reembolsado': valor_reembolsado,
+                'valor_liquido': pagamento.valor - valor_reembolsado,
+            })
 
-            return response
+        return linhas
 
+    @staticmethod
+    def _exportar_csv(evento, linhas, cabecalhos, campos):
+        response = HttpResponse(
+            content_type='text/csv; charset=utf-8-sig'
+        )
+        response['Content-Disposition'] = (
+            f'attachment; filename="relatorio_financeiro_evento_{evento.id}.csv"'
+        )
+
+        writer = csv.writer(response, delimiter=';')
+        writer.writerow(cabecalhos)
+
+        for linha in linhas:
+            writer.writerow([
+                linha[campo] if linha[campo] is not None else ''
+                for campo in campos
+            ])
+
+        return response
+
+    @staticmethod
+    def _exportar_xlsx(evento, linhas, cabecalhos, campos):
         workbook = Workbook()
         worksheet = workbook.active
         worksheet.title = 'Relatório financeiro'
@@ -971,10 +991,18 @@ class RelatorioFinanceiroEventoView(APIView):
         worksheet.append(cabecalhos)
 
         for linha in linhas:
-            worksheet.append([
-                linha[campo]
-                for campo in campos
-            ])
+            valores = []
+
+            for campo in campos:
+                valor = linha[campo]
+
+                if campo == 'data_pagamento' and valor is not None:
+                    if timezone.is_aware(valor):
+                        valor = timezone.localtime(valor).replace(tzinfo=None)
+
+                valores.append(valor)
+
+            worksheet.append(valores)
 
         worksheet.freeze_panes = 'A2'
         worksheet.auto_filter.ref = worksheet.dimensions

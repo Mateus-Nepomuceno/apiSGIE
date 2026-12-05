@@ -1,16 +1,14 @@
+import csv
+import zipfile
 from datetime import date, time, timedelta
 from decimal import Decimal
+from io import BytesIO, StringIO
 from unittest.mock import patch
-import csv
-from io import StringIO, BytesIO
-import zipfile
-import openpyxl
-from io import BytesIO
-from decimal import Decimal
 
-from django.core.files.base import ContentFile
+import openpyxl
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
@@ -610,7 +608,7 @@ class PagamentosServiceTests(TestCase):
             )
 
     def test_nao_permite_duas_cobrancas_pendentes_para_mesma_inscricao(self):
-        primeira_cobranca = ServicoCobranca.gerar_cobranca(
+        ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
             lote=self.lote,
         )
@@ -700,7 +698,6 @@ class PagamentosServiceTests(TestCase):
             vagas_antes_reembolso,
         )
 
-
     @patch(
         'pagamentos.services.GatewaySimulado.enviar_reembolso'
     )
@@ -785,7 +782,6 @@ class PagamentosServiceTests(TestCase):
         # O gateway deve ter sido acionado uma única vez.
         mock_enviar_reembolso.assert_called_once_with(reembolso)
 
-
     @patch(
         'pagamentos.services.GatewaySimulado.enviar_reembolso'
     )
@@ -865,7 +861,7 @@ class PagamentosServiceTests(TestCase):
         mock_enviar_reembolso.assert_called_once_with(reembolso)
 
 
-class PagamentosAPITests(TestCase):
+class PagamentosAPITests(TestCase):  # noqa: PLR0904
     def setUp(self):
         self.client = APIClient()
         self.organizador = Usuario.objects.create_user(
@@ -1289,7 +1285,6 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(Decimal(str(resp_org.data['total_arrecadado_bruto'])), Decimal('80.00'))
         self.assertEqual(Decimal(str(resp_org.data['total_liquido'])), Decimal('80.00'))
 
-
     def _criar_pagamento_aprovado_para_relatorio(self):
         cobranca = ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
@@ -1398,7 +1393,6 @@ class PagamentosAPITests(TestCase):
             response.status_code,
             status.HTTP_403_FORBIDDEN,
         )
-
 
     def test_nao_permite_cobranca_com_lote_de_outro_evento(self):
         outro_evento = Evento.objects.create(
@@ -1619,7 +1613,6 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(cobranca.status, StatusCobranca.PAGA)
         self.assertEqual(self.inscricao.status, 'confirmada')
 
-    
     def test_organizador_de_outro_evento_nao_pode_analisar_reembolso(self):
         outro_organizador = Usuario.objects.create_user(
             email='outro.organizador@evento.com',
@@ -1704,7 +1697,6 @@ class PagamentosAPITests(TestCase):
             'confirmada',
         )
 
-
     def test_organizador_pode_gerar_pdf_certificado(self):
         certificado = Certificado.objects.create(
             inscricao=self.inscricao,
@@ -1773,7 +1765,6 @@ class PagamentosAPITests(TestCase):
 
         certificado.refresh_from_db()
         self.assertFalse(bool(certificado.arquivo))
-
 
     def test_participante_pode_baixar_proprio_certificado(self):
         certificado = Certificado.objects.create(
@@ -1867,137 +1858,133 @@ class PagamentosAPITests(TestCase):
         response.close()
         certificado.arquivo.delete(save=True)
 
+    def test_relatorio_csv_exibe_valores_do_reembolso_parcial(self):
+        pagamento = self._criar_pagamento_aprovado_para_relatorio()
 
-def test_relatorio_csv_exibe_valores_do_reembolso_parcial(self):
-    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+        servico = ServicoPagamento()
 
-    servico = ServicoPagamento()
+        reembolso = servico.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Solicitação de reembolso parcial',
+            solicitado_por=self.participante,
+            valor=Decimal('30.00'),
+        )
 
-    reembolso = servico.solicitar_reembolso(
-        pagamento=pagamento,
-        motivo='Solicitação de reembolso parcial',
-        solicitado_por=self.participante,
-        valor=Decimal('30.00'),
-    )
+        servico.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Reembolso parcial aprovado',
+        )
 
-    servico.aprovar_reembolso(
-        reembolso=reembolso,
-        analisado_por=self.organizador,
-        motivo_analise='Reembolso parcial aprovado',
-    )
+        self.client.force_authenticate(user=self.organizador)
 
-    self.client.force_authenticate(user=self.organizador)
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=csv'
+        )
 
-    response = self.client.get(
-        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=csv'
-    )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
-    self.assertEqual(response.status_code, status.HTTP_200_OK)
+        conteudo = response.content.decode('utf-8-sig')
+        leitor = csv.reader(StringIO(conteudo), delimiter=';')
+        linhas = list(leitor)
 
-    conteudo = response.content.decode('utf-8-sig')
-    leitor = csv.reader(StringIO(conteudo), delimiter=';')
-    linhas = list(leitor)
+        self.assertEqual(len(linhas), 2)
 
-    self.assertEqual(len(linhas), 2)
+        self.assertEqual(linhas[1][5], '80.00')
+        self.assertEqual(linhas[1][9], '30.00')
+        self.assertEqual(linhas[1][10], '50.00')
 
-    self.assertEqual(linhas[1][5], '80.00')
-    self.assertEqual(linhas[1][9], '30.00')
-    self.assertEqual(linhas[1][10], '50.00')
+    def test_relatorio_xlsx_exibe_valores_do_reembolso_parcial(self):
+        pagamento = self._criar_pagamento_aprovado_para_relatorio()
 
+        servico = ServicoPagamento()
 
-def test_relatorio_xlsx_exibe_valores_do_reembolso_parcial(self):
-    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+        reembolso = servico.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Solicitação de reembolso parcial',
+            solicitado_por=self.participante,
+            valor=Decimal('30.00'),
+        )
 
-    servico = ServicoPagamento()
+        servico.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Reembolso parcial aprovado',
+        )
 
-    reembolso = servico.solicitar_reembolso(
-        pagamento=pagamento,
-        motivo='Solicitação de reembolso parcial',
-        solicitado_por=self.participante,
-        valor=Decimal('30.00'),
-    )
+        self.client.force_authenticate(user=self.organizador)
 
-    servico.aprovar_reembolso(
-        reembolso=reembolso,
-        analisado_por=self.organizador,
-        motivo_analise='Reembolso parcial aprovado',
-    )
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=xlsx'
+        )
 
-    self.client.force_authenticate(user=self.organizador)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
-    response = self.client.get(
-        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=xlsx'
-    )
+        arquivo = BytesIO(response.content)
+        workbook = openpyxl.load_workbook(arquivo, data_only=True)
 
-    self.assertEqual(response.status_code, status.HTTP_200_OK)
+        worksheet = workbook['Relatório financeiro']
 
-    arquivo = BytesIO(response.content)
-    workbook = openpyxl.load_workbook(arquivo, data_only=True)
+        self.assertEqual(worksheet.max_row, 2)
 
-    worksheet = workbook['Relatório financeiro']
+        self.assertEqual(worksheet.cell(row=2, column=6).value, 80)
+        self.assertEqual(worksheet.cell(row=2, column=10).value, 30)
+        self.assertEqual(worksheet.cell(row=2, column=11).value, 50)
 
-    self.assertEqual(worksheet.max_row, 2)
+    def test_relatorio_financeiro_considera_reembolso_parcial(self):
+        pagamento = self._criar_pagamento_aprovado_para_relatorio()
 
-    self.assertEqual(worksheet.cell(row=2, column=6).value, 80)
-    self.assertEqual(worksheet.cell(row=2, column=10).value, 30)
-    self.assertEqual(worksheet.cell(row=2, column=11).value, 50)
+        servico = ServicoPagamento()
 
+        # O participante solicita o reembolso de R$ 30,00.
+        reembolso = servico.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Solicitação de reembolso parcial',
+            solicitado_por=self.participante,
+            valor=Decimal('30.00'),
+        )
 
-    
-def test_relatorio_financeiro_considera_reembolso_parcial(self):
-    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+        # O organizador aprova a solicitação.
+        reembolso = servico.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Reembolso parcial aprovado',
+        )
 
-    servico = ServicoPagamento()
+        self.assertEqual(
+            reembolso.status,
+            StatusReembolso.CONCLUIDO,
+        )
 
-    # O participante solicita o reembolso de R$ 30,00.
-    reembolso = servico.solicitar_reembolso(
-        pagamento=pagamento,
-        motivo='Solicitação de reembolso parcial',
-        solicitado_por=self.participante,
-        valor=Decimal('30.00'),
-    )
+        pagamento.refresh_from_db()
 
-    # O organizador aprova a solicitação.
-    reembolso = servico.aprovar_reembolso(
-        reembolso=reembolso,
-        analisado_por=self.organizador,
-        motivo_analise='Reembolso parcial aprovado',
-    )
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+        )
 
-    self.assertEqual(
-        reembolso.status,
-        StatusReembolso.CONCLUIDO,
-    )
+        self.client.force_authenticate(user=self.organizador)
 
-    pagamento.refresh_from_db()
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/'
+        )
 
-    self.assertEqual(
-        pagamento.status,
-        StatusPagamento.PARCIALMENTE_REEMBOLSADO,
-    )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
-    self.client.force_authenticate(user=self.organizador)
+        self.assertEqual(
+            Decimal(str(response.data['total_arrecadado_bruto'])),
+            Decimal('80.00'),
+        )
 
-    response = self.client.get(
-        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/'
-    )
+        self.assertEqual(
+            Decimal(str(response.data['total_reembolsado'])),
+            Decimal('30.00'),
+        )
 
-    self.assertEqual(response.status_code, status.HTTP_200_OK)
-
-    self.assertEqual(
-        Decimal(str(response.data['total_arrecadado'])),
-        Decimal('80.00'),
-    )
-
-    self.assertEqual(
-        Decimal(str(response.data['total_reembolsado'])),
-        Decimal('30.00'),
-    )
-
-    self.assertEqual(
-        Decimal(str(response.data['total_liquido'])),
-        Decimal('50.00'),
-    )
+        self.assertEqual(
+            Decimal(str(response.data['total_liquido'])),
+            Decimal('50.00'),
+        )
 
 
 class PagamentosValidatorsTests(TestCase):

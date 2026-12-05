@@ -398,7 +398,7 @@ class Pagamento(ModeloUUID):
     )
     status = models.CharField(
         _('Status do Pagamento'),
-        max_length=20,
+        max_length=24,
         choices=StatusPagamento.choices,
         default=StatusPagamento.PENDENTE,
     )

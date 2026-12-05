@@ -1,3 +1,4 @@
+
 name: Django CI
 
 on:
@@ -10,24 +11,42 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    env:
+      DJANGO_SECRET_KEY: ci-only-secret-key-for-github-actions-1234567890
+      DJANGO_DEBUG: "0"
+
     strategy:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
-          cache-dependency-path: requirements.txt
-          
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          
+          pip install -r requirements-dev.txt
+
+      - name: Check Dependencies
+        run: python -m pip check
+
+      - name: Run Ruff
+        run: python -m ruff check pagamentos inscricao/views.py --output-format concise
+
+      - name: Django System Check
+        run: python manage.py check
+
+      - name: Check Migrations
+        run: python manage.py makemigrations --check --dry-run
+
       - name: Run Tests
         run: python manage.py test

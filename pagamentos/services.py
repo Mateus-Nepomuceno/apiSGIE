@@ -4,8 +4,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Optional, override
-from django.db import transaction
-from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -256,6 +254,28 @@ class ServicoCobranca:
     """
 
     @staticmethod
+    def _validar_categoria_e_lote(
+        inscricao: Inscricao,
+        categoria: Optional[CategoriaPreco],
+        lote: Optional[Lote],
+    ) -> None:
+        """Valida se a categoria e o lote pertencem à inscrição."""
+        if categoria and categoria.evento_id != inscricao.evento_id:
+            raise ValidationError(
+                _('A categoria de preço selecionada não pertence ao evento da inscrição.')
+            )
+
+        if lote and lote.categoria_preco.evento_id != inscricao.evento_id:
+            raise ValidationError(
+                _('O lote selecionado não pertence ao evento da inscrição.')
+            )
+
+        if lote and categoria and lote.categoria_preco_id != categoria.id:
+            raise ValidationError(
+                _('O lote selecionado não pertence à categoria de preço informada.')
+            )
+
+    @staticmethod
     @transaction.atomic
     def gerar_cobranca(
         inscricao: Inscricao,
@@ -268,7 +288,7 @@ class ServicoCobranca:
             raise ValidationError(
                 _('Inscrições na lista de espera não podem gerar cobrança antes da liberação de uma vaga.')
             )
-        
+
         """
         Cria a cobrança para a inscrição com status PENDENTE e valor calculado (Passos 3 a 5).
         """
@@ -292,22 +312,11 @@ class ServicoCobranca:
                     _('Esta inscrição já possui uma cobrança pendente.')
                 )
         # A categoria de preço precisa pertencer ao evento da inscrição.
-        if categoria and categoria.evento_id != inscricao.evento_id:
-            raise ValidationError(
-                _('A categoria de preço selecionada não pertence ao evento da inscrição.')
-            )
-
-        # O lote precisa pertencer ao evento da inscrição.
-        if lote and lote.categoria_preco.evento_id != inscricao.evento_id:
-            raise ValidationError(
-                _('O lote selecionado não pertence ao evento da inscrição.')
-            )
-
-        # Quando categoria e lote forem informados, precisam estar relacionados.
-        if lote and categoria and lote.categoria_preco_id != categoria.id:
-            raise ValidationError(
-                _('O lote selecionado não pertence à categoria de preço informada.')
-            )
+        ServicoCobranca._validar_categoria_e_lote(
+            inscricao=inscricao,
+            categoria=categoria,
+            lote=lote,
+        )
 
         # Determina o lote aplicável se não fornecido explicitamente
         if not lote and categoria:
@@ -420,12 +429,12 @@ class ServicoPagamento:
         """
         if cobranca.status == StatusCobranca.PAGA:
             raise ValidationError(_('Esta cobrança já foi quitada.'))
-        
+
         if cobranca.inscricao.status == 'lista_espera':
             raise ValidationError(
                 _('Não é possível processar o pagamento enquanto a inscrição estiver na lista de espera.')
             )
-        
+
         if cobranca.esta_vencida:
             cobranca.status = StatusCobranca.EXPIRADA
             cobranca.save(update_fields=['status'])
@@ -536,9 +545,9 @@ class ServicoPagamento:
 
         return pagamento
 
+    @staticmethod
     @transaction.atomic
     def solicitar_reembolso(
-        self,
         pagamento: Pagamento,
         motivo: str,
         solicitado_por,
@@ -583,8 +592,6 @@ class ServicoPagamento:
             solicitado_por=solicitado_por,
             status=StatusReembolso.SOLICITADO,
         )
-
-
 
     def aprovar_reembolso(
         self,
@@ -768,56 +775,48 @@ class ServicoPagamento:
 
         return reembolso
 
-
-        @transaction.atomic
-        def recusar_reembolso(
-            self,
-            reembolso: Reembolso,
+    @staticmethod
+    @transaction.atomic
+    def recusar_reembolso(
+        reembolso: Reembolso,
+        analisado_por,
+        motivo_analise: str,
+    ) -> Reembolso:
+        """
+        Recusa uma solicitação pendente sem executar estorno.
+        """
+        reembolso = Reembolso.objects.select_for_update().select_related(
+            'pagamento__cobranca__inscricao__evento'
+        ).get(pk=reembolso.pk)
+        if reembolso.status != StatusReembolso.SOLICITADO:
+            raise ValidationError(
+                _('Somente solicitações pendentes podem ser recusadas.')
+            )
+        if not motivo_analise or not motivo_analise.strip():
+            raise ValidationError(
+                _('Informe o motivo da recusa.')
+            )
+        reembolso.status = StatusReembolso.RECUSADO
+        reembolso.analisado_por = analisado_por
+        reembolso.motivo_analise = motivo_analise.strip()
+        reembolso.save(update_fields=[
+            'status',
+            'analisado_por',
+            'motivo_analise',
+            'atualizado_em',
+        ])
+        inscricao = reembolso.pagamento.cobranca.inscricao
+        ServicoNotificacao.notificar_participante(
+            destinatario=inscricao.usuario,
+            assunto=f'Reembolso recusado - {inscricao.evento.nome}',
+            mensagem=(
+                'Sua solicitação de reembolso foi recusada.\n\n'
+                f'Motivo: {reembolso.motivo_analise}'
+            ),
+        )
+        logger.info(
+            'Reembolso #%s recusado por %s.',
+            reembolso.id,
             analisado_por,
-            motivo_analise: str,
-        ) -> Reembolso:
-            """
-            Recusa uma solicitação pendente sem executar estorno.
-            """
-            reembolso = Reembolso.objects.select_for_update().select_related(
-                'pagamento__cobranca__inscricao__evento'
-            ).get(pk=reembolso.pk)
-
-            if reembolso.status != StatusReembolso.SOLICITADO:
-                raise ValidationError(
-                    _('Somente solicitações pendentes podem ser recusadas.')
-                )
-
-            if not motivo_analise or not motivo_analise.strip():
-                raise ValidationError(
-                    _('Informe o motivo da recusa.')
-                )
-
-            reembolso.status = StatusReembolso.RECUSADO
-            reembolso.analisado_por = analisado_por
-            reembolso.motivo_analise = motivo_analise.strip()
-            reembolso.save(update_fields=[
-                'status',
-                'analisado_por',
-                'motivo_analise',
-                'atualizado_em',
-            ])
-
-            inscricao = reembolso.pagamento.cobranca.inscricao
-
-            ServicoNotificacao.notificar_participante(
-                destinatario=inscricao.usuario,
-                assunto=f'Reembolso recusado - {inscricao.evento.nome}',
-                mensagem=(
-                    'Sua solicitação de reembolso foi recusada.\n\n'
-                    f'Motivo: {reembolso.motivo_analise}'
-                ),
-            )
-
-            logger.info(
-                'Reembolso #%s recusado por %s.',
-                reembolso.id,
-                analisado_por,
-            )
-
-            return reembolso
+        )
+        return reembolso
