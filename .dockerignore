@@ -15,3 +15,4 @@ htmlcov
 .mypy_cache
 .vscode
 .agents
+.venv-clean/
