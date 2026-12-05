@@ -2,6 +2,12 @@ import logging
 from decimal import Decimal
 from typing import override
 import hmac
+import csv
+from io import BytesIO
+from django.http import FileResponse
+
+from django.http import HttpResponse
+from openpyxl import Workbook
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -12,6 +18,21 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.core.files.base import ContentFile
+from django.utils import timezone
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    SimpleDocTemplate,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
@@ -19,6 +40,8 @@ from django.db import transaction
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from pagamentos.services import ServicoCobranca
+
+from .permissions import usuario_e_organizador_ou_admin
 
 from eventos.models import Evento
 from pagamentos.models import (
@@ -63,6 +86,7 @@ def get_eventos_organizados_ids(user) -> list[int]:
     return list(user.papeis_contextuais.filter(papel=Papel.ORGANIZADOR, ativo=True).values_list('evento_id', flat=True))
 
 
+
 class CategoriaPrecoViewSet(viewsets.ModelViewSet):
     """
     CRUD de categorias de preço do evento (UC2).
@@ -77,31 +101,36 @@ class CategoriaPrecoViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         queryset = super().get_queryset()
         evento_id = self.request.query_params.get('evento')
+
         if evento_id:
             queryset = queryset.filter(evento_id=evento_id)
+
         return queryset
 
-        def _validar_permissao_evento(self, evento):
-            if not usuario_e_organizador_ou_admin(self.request.user, evento):
-                raise PermissionDenied(
-                    'Você não possui autorização para gerenciar '
-                    'categorias de preço deste evento.'
-                )
-
-        @override
-        def perform_create(self, serializer):
-            evento = serializer.validated_data['evento']
-            self._validar_permissao_evento(evento)
-            serializer.save()
-
-        @override
-        def perform_update(self, serializer):
-            evento = serializer.validated_data.get(
-                'evento',
-                serializer.instance.evento
+    def _validar_permissao_evento(self, evento):
+        if not usuario_e_organizador_ou_admin(
+            self.request.user, evento
+        ):
+            raise PermissionDenied(
+                'Você não possui autorização para gerenciar '
+                'categorias de preço deste evento.'
             )
-            self._validar_permissao_evento(evento)
-            serializer.save()
+
+    @override
+    def perform_create(self, serializer):
+        evento = serializer.validated_data['evento']
+        self._validar_permissao_evento(evento)
+        serializer.save()
+
+    @override
+    def perform_update(self, serializer):
+        evento = serializer.validated_data.get(
+            'evento',
+            serializer.instance.evento
+        )
+        self._validar_permissao_evento(evento)
+        serializer.save()
+
 
 
 class LoteViewSet(viewsets.ModelViewSet):
@@ -110,7 +139,9 @@ class LoteViewSet(viewsets.ModelViewSet):
     Apenas organizadores do evento ou administradores podem criar ou alterar.
     """
 
-    queryset = Lote.objects.select_related('categoria_preco__evento').all()
+    queryset = Lote.objects.select_related(
+        'categoria_preco__evento'
+    ).all()
     serializer_class = LoteSerializer
     permission_classes = [IsOrganizadorDoEventoOuAdmin]
 
@@ -119,35 +150,44 @@ class LoteViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
         categoria_id = self.request.query_params.get('categoria')
         evento_id = self.request.query_params.get('evento')
+
         if categoria_id:
-            queryset = queryset.filter(categoria_preco_id=categoria_id)
+            queryset = queryset.filter(
+                categoria_preco_id=categoria_id
+            )
+
         if evento_id:
-            queryset = queryset.filter(categoria_preco__evento_id=evento_id)
+            queryset = queryset.filter(
+                categoria_preco__evento_id=evento_id
+            )
+
         return queryset
 
-        def _validar_permissao_categoria(self, categoria):
-            evento = categoria.evento
+    def _validar_permissao_categoria(self, categoria):
+        evento = categoria.evento
 
-            if not usuario_e_organizador_ou_admin(self.request.user, evento):
-                raise PermissionDenied(
-                    'Você não possui autorização para gerenciar '
-                    'lotes deste evento.'
-                )
-
-        @override
-        def perform_create(self, serializer):
-            categoria = serializer.validated_data['categoria_preco']
-            self._validar_permissao_categoria(categoria)
-            serializer.save()
-
-        @override
-        def perform_update(self, serializer):
-            categoria = serializer.validated_data.get(
-                'categoria_preco',
-                serializer.instance.categoria_preco
+        if not usuario_e_organizador_ou_admin(
+            self.request.user, evento
+        ):
+            raise PermissionDenied(
+                'Você não possui autorização para gerenciar '
+                'lotes deste evento.'
             )
-            self._validar_permissao_categoria(categoria)
-            serializer.save()
+
+    @override
+    def perform_create(self, serializer):
+        categoria = serializer.validated_data['categoria_preco']
+        self._validar_permissao_categoria(categoria)
+        serializer.save()
+
+    @override
+    def perform_update(self, serializer):
+        categoria = serializer.validated_data.get(
+            'categoria_preco',
+            serializer.instance.categoria_preco
+        )
+        self._validar_permissao_categoria(categoria)
+        serializer.save()
 
 
 class CobrancaViewSet(viewsets.ModelViewSet):
@@ -361,6 +401,98 @@ class ReembolsoViewSet(viewsets.ReadOnlyModelViewSet):
         return Reembolso.objects.filter(Q(solicitado_por=user) | Q(pagamento__cobranca__inscricao__evento__usuario_representante=user) | Q(pagamento__cobranca__inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('pagamento__cobranca__inscricao')
 
 
+    def _validar_permissao_analise(self, request, reembolso):
+        """
+        Somente administradores e organizadores do evento
+        podem analisar solicitações de reembolso.
+        """
+        evento = reembolso.pagamento.cobranca.inscricao.evento
+
+        if not usuario_e_organizador_ou_admin(request.user, evento):
+            raise PermissionDenied(
+                'Você não possui autorização para analisar '
+                'reembolsos deste evento.'
+            )
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='aprovar',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def aprovar(self, request, pk=None):
+        """
+        Aprova uma solicitação e executa o reembolso no gateway.
+        """
+        reembolso = self.get_object()
+
+        self._validar_permissao_analise(request, reembolso)
+
+        motivo_analise = request.data.get('motivo_analise', '')
+
+        if not isinstance(motivo_analise, str):
+            raise ValidationError({
+                'motivo_analise': 'Informe um texto válido.'
+            })
+
+        servico = ServicoPagamento()
+
+        try:
+            reembolso = servico.aprovar_reembolso(
+                reembolso=reembolso,
+                analisado_por=request.user,
+                motivo_analise=motivo_analise.strip(),
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(
+                exc.messages
+            ) from exc
+
+        return Response(
+            ReembolsoSerializer(reembolso).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='recusar',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def recusar(self, request, pk=None):
+        """
+        Recusa uma solicitação pendente sem executar estorno.
+        """
+        reembolso = self.get_object()
+
+        self._validar_permissao_analise(request, reembolso)
+
+        motivo_analise = request.data.get('motivo_analise')
+
+        if not isinstance(motivo_analise, str) or not motivo_analise.strip():
+            raise ValidationError({
+                'motivo_analise': 'Informe o motivo da recusa.'
+            })
+
+        servico = ServicoPagamento()
+
+        try:
+            reembolso = servico.recusar_reembolso(
+                reembolso=reembolso,
+                analisado_por=request.user,
+                motivo_analise=motivo_analise.strip(),
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(
+                exc.messages
+            ) from exc
+
+        return Response(
+            ReembolsoSerializer(reembolso).data,
+            status=status.HTTP_200_OK,
+        )
+
+
 class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
     """
     Consulta e validação de certificados (UC11, UC5).
@@ -381,12 +513,187 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
         org_eventos_ids = get_eventos_organizados_ids(user)
         return Certificado.objects.filter((Q(inscricao__usuario=user) & Q(disponivel=True)) | Q(inscricao__evento__usuario_representante=user) | Q(inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('inscricao__evento', 'inscricao__usuario')
 
+    
     @action(
-        detail=False,
-        methods=['get'],
-        url_path='validar/(?P<codigo>[^/.]+)',
-        permission_classes=[permissions.AllowAny],
+        detail=True,
+        methods=['post'],
+        url_path='gerar-pdf',
     )
+    def gerar_pdf(self, request, pk=None):
+        """
+        Gera e armazena o PDF de um certificado disponível.
+        Apenas organizadores do evento e administradores podem emitir.
+        """
+        certificado = self.get_object()
+
+        evento = certificado.inscricao.evento
+
+        if not usuario_e_organizador_ou_admin(request.user, evento):
+            return Response(
+                {'detail': 'Você não tem permissão para emitir este certificado.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not certificado.disponivel:
+            return Response(
+                {'detail': 'Este certificado ainda não está disponível para emissão.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        participante = certificado.inscricao.usuario
+        data_emissao = timezone.localtime(certificado.emitido_em)
+
+        # Evita que caracteres especiais sejam interpretados como marcação HTML.
+        from xml.sax.saxutils import escape
+
+        buffer = BytesIO()
+
+        documento = SimpleDocTemplate(
+            buffer,
+            pagesize=A4,
+            rightMargin=25 * mm,
+            leftMargin=25 * mm,
+            topMargin=25 * mm,
+            bottomMargin=25 * mm,
+        )
+
+        estilos = getSampleStyleSheet()
+
+        estilo_titulo = ParagraphStyle(
+            'TituloCertificado',
+            parent=estilos['Title'],
+            alignment=TA_CENTER,
+            fontSize=24,
+            leading=30,
+            textColor=colors.HexColor('#243B64'),
+            spaceAfter=25,
+        )
+
+        estilo_texto = ParagraphStyle(
+            'TextoCertificado',
+            parent=estilos['BodyText'],
+            alignment=TA_CENTER,
+            fontSize=13,
+            leading=22,
+        )
+
+        estilo_detalhe = ParagraphStyle(
+            'DetalheCertificado',
+            parent=estilos['BodyText'],
+            alignment=TA_CENTER,
+            fontSize=10,
+            leading=16,
+        )
+
+        nome_participante = escape(participante.nome_completo)
+        nome_evento = escape(evento.nome)
+        codigo = escape(str(certificado.codigo_autenticacao))
+
+        elementos = [
+            Spacer(1, 25 * mm),
+            Paragraph('CERTIFICADO', estilo_titulo),
+            Paragraph(
+                'Certificamos que',
+                estilo_texto,
+            ),
+            Spacer(1, 8 * mm),
+            Paragraph(
+                f'<b>{nome_participante}</b>',
+                estilo_titulo,
+            ),
+            Paragraph(
+                f'participou do evento <b>{nome_evento}</b>, '
+                f'com carga horária de '
+                f'<b>{certificado.carga_horaria} horas</b>.',
+                estilo_texto,
+            ),
+            Spacer(1, 18 * mm),
+            Paragraph(
+                f'Emitido em {data_emissao.strftime("%d/%m/%Y")}',
+                estilo_detalhe,
+            ),
+            Spacer(1, 12 * mm),
+            Paragraph(
+                f'Código de autenticação: {codigo}',
+                estilo_detalhe,
+            ),
+            Spacer(1, 5 * mm),
+            Paragraph(
+                'A autenticidade deste documento pode ser '
+                'confirmada pelo código de autenticação.',
+                estilo_detalhe,
+            ),
+        ]
+
+        documento.build(elementos)
+
+        buffer.seek(0)
+
+        nome_arquivo = (
+            f'certificado_{certificado.codigo_autenticacao}.pdf'
+        )
+
+        certificado.arquivo.save(
+            nome_arquivo,
+            ContentFile(buffer.getvalue()),
+            save=True,
+        )
+
+        return Response(
+            CertificadoSerializer(
+                certificado,
+                context={'request': request},
+            ).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+    @action(
+        detail=True,
+        methods=['get'],
+        url_path='download',
+    )
+    def download(self, request, pk=None):
+        """
+        Disponibiliza o PDF do certificado ao participante,
+        organizador do evento ou administrador autorizado.
+        """
+        certificado = self.get_object()
+
+        if not certificado.disponivel:
+            return Response(
+                {'detail': 'Este certificado não está disponível.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not certificado.arquivo:
+            return Response(
+                {'detail': 'O PDF deste certificado ainda não foi gerado.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        try:
+            arquivo = certificado.arquivo.open('rb')
+        except (FileNotFoundError, OSError):
+            return Response(
+                {'detail': 'O arquivo do certificado não foi encontrado.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        nome_arquivo = (
+            f'certificado_{certificado.codigo_autenticacao}.pdf'
+        )
+
+        response = FileResponse(
+            arquivo,
+            as_attachment=True,
+            filename=nome_arquivo,
+            content_type='application/pdf',
+        )
+
+        return response
+
+
     def validar(self, request, codigo=None):
         """
         Validação pública de autenticidade de um certificado via código hash.
@@ -472,9 +779,11 @@ class WebhookPagamentoView(APIView):
             status=status.HTTP_200_OK,
         )
     
+
 class RelatorioFinanceiroEventoView(APIView):
     """
     Geração de relatório e métricas financeiras do evento (UC3).
+    Exportação em JSON, CSV e XLSX.
     Apenas organizadores ou administradores.
     """
 
@@ -483,26 +792,89 @@ class RelatorioFinanceiroEventoView(APIView):
     @override
     def get(self, request, evento_id: int):
         evento = get_object_or_404(Evento, pk=evento_id)
+
         if not usuario_e_organizador_ou_admin(request.user, evento):
-            raise PermissionDenied('Apenas o organizador do evento pode acessar relatórios financeiros.')
+            raise PermissionDenied(
+                'Apenas o organizador do evento pode acessar relatórios financeiros.'
+            )
 
-        cobrancas = Cobranca.objects.filter(inscricao__evento=evento)
-        pagamentos = Pagamento.objects.filter(cobranca__inscricao__evento=evento)
-        reembolsos = Reembolso.objects.filter(pagamento__cobranca__inscricao__evento=evento)
+        formato = request.query_params.get('formato', 'json').lower()
 
-        total_arrecadado = pagamentos.filter(status=StatusPagamento.APROVADO).aggregate(total=Sum('valor'))['total'] or Decimal('0.00')
+        if formato not in ('json', 'csv', 'xlsx'):
+            raise ValidationError({
+                'formato': 'Formato inválido. Utilize json, csv ou xlsx.'
+            })
 
-        total_pendente = cobrancas.filter(status=StatusCobranca.PENDENTE).aggregate(total=Sum('valor_final'))['total'] or Decimal('0.00')
+        cobrancas = Cobranca.objects.filter(
+            inscricao__evento=evento
+        ).select_related(
+            'inscricao__usuario',
+            'inscricao__evento',
+            'lote',
+        )
 
-        total_reembolsado = reembolsos.filter(status=StatusReembolso.CONCLUIDO).aggregate(total=Sum('valor'))['total'] or Decimal('0.00')
+        pagamentos = Pagamento.objects.filter(
+            cobranca__inscricao__evento=evento
+        ).select_related(
+            'cobranca__inscricao__usuario',
+            'cobranca__inscricao__evento',
+            'cobranca__lote',
+        ).prefetch_related('reembolso')
+
+        reembolsos = Reembolso.objects.filter(
+            pagamento__cobranca__inscricao__evento=evento
+        )
+
+        pagamentos_confirmados = pagamentos.filter(
+            status__in=[
+                StatusPagamento.APROVADO,
+                StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+                StatusPagamento.REEMBOLSADO,
+            ]
+        )
+
+        total_arrecadado = (
+            pagamentos_confirmados.aggregate(total=Sum('valor'))['total']
+            or Decimal('0.00')
+        )
+
+        total_pendente = (
+            cobrancas.filter(
+                status=StatusCobranca.PENDENTE
+            ).aggregate(total=Sum('valor_final'))['total']
+            or Decimal('0.00')
+        )
+
+        total_reembolsado = (
+            reembolsos.filter(
+                status=StatusReembolso.CONCLUIDO
+            ).aggregate(total=Sum('valor'))['total']
+            or Decimal('0.00')
+        )
 
         total_liquido = total_arrecadado - total_reembolsado
 
-        distribuicao_metodos = list(pagamentos.filter(status=StatusPagamento.APROVADO).values('metodo').annotate(quantidade=Count('id'), total=Sum('valor')))
+        distribuicao_metodos = list(
+            pagamentos_confirmados.values('metodo').annotate(
+                quantidade=Count('id'),
+                total=Sum('valor'),
+            )
+        )
 
-        vendas_por_lote = list(cobrancas.filter(status=StatusCobranca.PAGA, lote__isnull=False).values('lote__nome', 'lote__numero').annotate(quantidade=Count('id'), total=Sum('valor_final')))
+        vendas_por_lote = list(
+            cobrancas.filter(
+                status=StatusCobranca.PAGA,
+                lote__isnull=False,
+            ).values(
+                'lote__nome',
+                'lote__numero',
+            ).annotate(
+                quantidade=Count('id'),
+                total=Sum('valor_final'),
+            )
+        )
 
-        return Response({
+        dados_relatorio = {
             'evento_id': evento.id,
             'evento_nome': evento.nome,
             'total_arrecadado_bruto': total_arrecadado,
@@ -512,4 +884,123 @@ class RelatorioFinanceiroEventoView(APIView):
             'total_cobrancas': cobrancas.count(),
             'distribuicao_metodos': distribuicao_metodos,
             'vendas_por_lote': vendas_por_lote,
-        })
+        }
+
+        if formato == 'json':
+            return Response(dados_relatorio)
+
+        linhas = []
+
+        for pagamento in pagamentos_confirmados.order_by('data_criacao'):
+            reembolso = getattr(pagamento, 'reembolso', None)
+
+            valor_reembolsado = (
+                reembolso.valor
+                if reembolso and reembolso.status == StatusReembolso.CONCLUIDO
+                else Decimal('0.00')
+            )
+
+            cobranca = pagamento.cobranca
+            inscricao = cobranca.inscricao
+
+            linhas.append({
+                'id_pagamento': str(pagamento.id),
+                'id_cobranca': str(cobranca.id),
+                'participante': inscricao.usuario.nome_completo,
+                'evento': evento.nome,
+                'lote': cobranca.lote.nome if cobranca.lote else '',
+                'valor_pago': pagamento.valor,
+                'metodo': pagamento.metodo,
+                'status': pagamento.status,
+                'data_pagamento': pagamento.data_pagamento,
+                'valor_reembolsado': valor_reembolsado,
+                'valor_liquido': pagamento.valor - valor_reembolsado,
+            })
+
+        cabecalhos = [
+            'ID do pagamento',
+            'ID da cobrança',
+            'Participante',
+            'Evento',
+            'Lote',
+            'Valor pago',
+            'Método',
+            'Status',
+            'Data do pagamento',
+            'Valor reembolsado',
+            'Valor líquido',
+        ]
+
+        campos = [
+            'id_pagamento',
+            'id_cobranca',
+            'participante',
+            'evento',
+            'lote',
+            'valor_pago',
+            'metodo',
+            'status',
+            'data_pagamento',
+            'valor_reembolsado',
+            'valor_liquido',
+        ]
+
+        if formato == 'csv':
+            response = HttpResponse(
+                content_type='text/csv; charset=utf-8-sig'
+            )
+            response['Content-Disposition'] = (
+                f'attachment; filename="relatorio_financeiro_evento_{evento.id}.csv"'
+            )
+
+            writer = csv.writer(response, delimiter=';')
+            writer.writerow(cabecalhos)
+
+            for linha in linhas:
+                writer.writerow([
+                    linha[campo] if linha[campo] is not None else ''
+                    for campo in campos
+                ])
+
+            return response
+
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = 'Relatório financeiro'
+
+        worksheet.append(cabecalhos)
+
+        for linha in linhas:
+            worksheet.append([
+                linha[campo]
+                for campo in campos
+            ])
+
+        worksheet.freeze_panes = 'A2'
+        worksheet.auto_filter.ref = worksheet.dimensions
+
+        for coluna in worksheet.columns:
+            largura = max(
+                len(str(celula.value or ''))
+                for celula in coluna
+            )
+            worksheet.column_dimensions[
+                coluna[0].column_letter
+            ].width = min(largura + 2, 45)
+
+        arquivo = BytesIO()
+        workbook.save(arquivo)
+        arquivo.seek(0)
+
+        response = HttpResponse(
+            arquivo.getvalue(),
+            content_type=(
+                'application/vnd.openxmlformats-officedocument.'
+                'spreadsheetml.sheet'
+            ),
+        )
+        response['Content-Disposition'] = (
+            f'attachment; filename="relatorio_financeiro_evento_{evento.id}.xlsx"'
+        )
+
+        return response

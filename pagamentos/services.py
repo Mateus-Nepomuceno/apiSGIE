@@ -4,6 +4,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Optional, override
+from django.db import transaction
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -289,7 +291,6 @@ class ServicoCobranca:
                 raise ValidationError(
                     _('Esta inscrição já possui uma cobrança pendente.')
                 )
-            n
         # A categoria de preço precisa pertencer ao evento da inscrição.
         if categoria and categoria.evento_id != inscricao.evento_id:
             raise ValidationError(
@@ -544,25 +545,38 @@ class ServicoPagamento:
         valor: Optional[Decimal] = None,
     ) -> Reembolso:
         """
-        Processa reembolso de pagamento aprovado conforme UC10 e UC13.
-        Ao concluir o reembolso:
-        - Pagamento transiciona para REEMBOLSADO.
-        - Cobrança é CANCELADA.
-        - Inscrição é cancelada.
-        - Se havia lote, a vaga é devolvida.
-        - A fila de espera do evento é reprocessada.
+        Registra uma solicitação de reembolso para análise administrativa.
+        Não executa o estorno no gateway nesta etapa.
         """
+        pagamento = Pagamento.objects.select_for_update().get(
+            pk=pagamento.pk
+        )
+
         if pagamento.status != StatusPagamento.APROVADO:
-            raise ValidationError(_('Apenas pagamentos aprovados podem ser reembolsados.'))
+            raise ValidationError(
+                _('Apenas pagamentos aprovados podem ser reembolsados.')
+            )
 
         if hasattr(pagamento, 'reembolso'):
-            raise ValidationError(_('Já existe um processo de reembolso para este pagamento.'))
+            raise ValidationError(
+                _('Já existe um processo de reembolso para este pagamento.')
+            )
 
-        valor_reembolso = valor or pagamento.valor
+        valor_reembolso = (
+            valor if valor is not None else pagamento.valor
+        )
+
+        if valor_reembolso <= Decimal('0.00'):
+            raise ValidationError(
+                _('O valor do reembolso deve ser maior que zero.')
+            )
+
         if valor_reembolso > pagamento.valor:
-            raise ValidationError(_('O valor do reembolso não pode ser superior ao valor do pagamento.'))
+            raise ValidationError(
+                _('O valor do reembolso não pode ser superior ao pagamento.')
+            )
 
-        reembolso = Reembolso.objects.create(
+        return Reembolso.objects.create(
             pagamento=pagamento,
             valor=valor_reembolso,
             motivo=motivo,
@@ -570,43 +584,240 @@ class ServicoPagamento:
             status=StatusReembolso.SOLICITADO,
         )
 
-        # Envia comando de estorno ao Gateway
-        resultado = self.gateway.enviar_reembolso(reembolso)
 
-        if resultado.sucesso:
-            reembolso.status = StatusReembolso.CONCLUIDO
-            reembolso.transacao_reembolso_id = resultado.transacao_reembolso_id
-            reembolso.data_conclusao = timezone.now()
-            reembolso.save(update_fields=['status', 'transacao_reembolso_id', 'data_conclusao'])
 
-            # Atualiza o ciclo de vida do pagamento
-            pagamento.atualizar_status(StatusPagamento.REEMBOLSADO)
+    def aprovar_reembolso(
+        self,
+        reembolso: Reembolso,
+        analisado_por,
+        motivo_analise: str = '',
+    ) -> Reembolso:
+        """
+        Aprova a solicitação e envia o estorno ao gateway.
 
+        Falhas técnicas mantêm o reembolso em PROCESSANDO,
+        permitindo análise e conciliação manual.
+        """
+
+        # Etapa 1: registra a aprovação administrativa.
+        # A transação é confirmada antes da chamada externa.
+        with transaction.atomic():
+            reembolso = (
+                Reembolso.objects
+                .select_for_update()
+                .select_related(
+                    'pagamento__cobranca__inscricao__evento',
+                    'pagamento__cobranca__lote',
+                )
+                .get(pk=reembolso.pk)
+            )
+
+            if reembolso.status != StatusReembolso.SOLICITADO:
+                raise ValidationError(
+                    _('Somente solicitações pendentes podem ser aprovadas.')
+                )
+
+            pagamento = reembolso.pagamento
+
+            if pagamento.status != StatusPagamento.APROVADO:
+                raise ValidationError(
+                    _('O pagamento não está mais elegível para reembolso.')
+                )
+
+            reembolso.status = StatusReembolso.PROCESSANDO
+            reembolso.analisado_por = analisado_por
+            reembolso.motivo_analise = motivo_analise
+
+            reembolso.save(update_fields=[
+                'status',
+                'analisado_por',
+                'motivo_analise',
+                'atualizado_em',
+            ])
+
+        # Etapa 2: chama o gateway fora da transação.
+        try:
+            resultado = self.gateway.enviar_reembolso(reembolso)
+
+        except Exception as erro:
+            # Uma exceção não confirma que o gateway deixou
+            # de processar o estorno. Portanto, não devemos
+            # marcar como recusado nem permitir novo envio automático.
+            with transaction.atomic():
+                reembolso = Reembolso.objects.get(pk=reembolso.pk)
+
+                reembolso.motivo_analise = (
+                    f'Falha de comunicação com o gateway: {str(erro)}'
+                )
+
+                reembolso.save(update_fields=[
+                    'motivo_analise',
+                    'atualizado_em',
+                ])
+
+            logger.exception(
+                'Exceção ao processar reembolso #%s no gateway. '
+                'O reembolso permanece PROCESSANDO para conciliação.',
+                reembolso.id,
+            )
+
+            return reembolso
+
+        if not resultado.sucesso:
+            with transaction.atomic():
+                reembolso = Reembolso.objects.get(pk=reembolso.pk)
+
+                reembolso.motivo_analise = (
+                    resultado.mensagem_erro
+                    or 'O gateway não confirmou o processamento do reembolso.'
+                )
+
+                reembolso.save(update_fields=[
+                    'motivo_analise',
+                    'atualizado_em',
+                ])
+
+            logger.error(
+                'Resultado inconclusivo ao processar reembolso #%s '
+                'no gateway: %s',
+                reembolso.id,
+                reembolso.motivo_analise,
+            )
+
+            return reembolso
+
+        # Etapa 3: registra a conclusão e aplica os efeitos financeiros.
+        with transaction.atomic():
+            reembolso = (
+                Reembolso.objects
+                .select_for_update()
+                .select_related(
+                    'pagamento__cobranca__inscricao__evento',
+                    'pagamento__cobranca__lote',
+                )
+                .get(pk=reembolso.pk)
+            )
+
+            pagamento = reembolso.pagamento
             cobranca = pagamento.cobranca
-            cobranca.status = StatusCobranca.CANCELADA
-            cobranca.save(update_fields=['status'])
-
             inscricao = cobranca.inscricao
-            inscricao.status = 'cancelada'
-            inscricao.save(update_fields=['status'])
 
-            # Devolve vaga ao lote
-            if cobranca.lote:
-                cobranca.lote.quantidade_disponivel += 1
-                cobranca.lote.save(update_fields=['quantidade_disponivel'])
+            reembolso.status = StatusReembolso.CONCLUIDO
+            reembolso.transacao_reembolso_id = (
+                resultado.transacao_reembolso_id
+            )
+            reembolso.data_conclusao = timezone.now()
 
-            # Aciona processamento da fila de espera do evento
-            processar_fila_espera(inscricao.evento)
+            reembolso.save(update_fields=[
+                'status',
+                'transacao_reembolso_id',
+                'data_conclusao',
+                'atualizado_em',
+            ])
+
+            if reembolso.valor < pagamento.valor:
+                # Reembolso parcial: mantém cobrança e inscrição confirmadas.
+                pagamento.atualizar_status(
+                    StatusPagamento.PARCIALMENTE_REEMBOLSADO
+                )
+
+                logger.info(
+                    'Reembolso parcial #%s concluído. '
+                    'Pagamento #%s permanece parcialmente reembolsado.',
+                    reembolso.id,
+                    pagamento.id,
+                )
+
+            else:
+                # Reembolso integral: cancela a inscrição e devolve a vaga.
+                pagamento.atualizar_status(
+                    StatusPagamento.REEMBOLSADO
+                )
+
+                cobranca.status = StatusCobranca.CANCELADA
+                cobranca.save(update_fields=['status'])
+
+                inscricao.status = 'cancelada'
+                inscricao.save(update_fields=['status'])
+
+                if cobranca.lote:
+                    cobranca.lote.quantidade_disponivel += 1
+                    cobranca.lote.save(
+                        update_fields=['quantidade_disponivel']
+                    )
+
+                processar_fila_espera(inscricao.evento)
+
+        # A notificação é enviada após a confirmação da transação.
+        ServicoNotificacao.notificar_participante(
+            destinatario=inscricao.usuario,
+            assunto=f'Reembolso aprovado - {inscricao.evento.nome}',
+            mensagem=(
+                f'Olá {inscricao.usuario.nome_completo},\n\n'
+                f'Seu reembolso de R$ {reembolso.valor:.2f} '
+                'foi aprovado e processado com sucesso.\n'
+                f'Identificador do estorno: '
+                f'{resultado.transacao_reembolso_id}'
+            ),
+        )
+
+        logger.info(
+            'Reembolso #%s aprovado e concluído.',
+            reembolso.id,
+        )
+
+        return reembolso
+
+
+        @transaction.atomic
+        def recusar_reembolso(
+            self,
+            reembolso: Reembolso,
+            analisado_por,
+            motivo_analise: str,
+        ) -> Reembolso:
+            """
+            Recusa uma solicitação pendente sem executar estorno.
+            """
+            reembolso = Reembolso.objects.select_for_update().select_related(
+                'pagamento__cobranca__inscricao__evento'
+            ).get(pk=reembolso.pk)
+
+            if reembolso.status != StatusReembolso.SOLICITADO:
+                raise ValidationError(
+                    _('Somente solicitações pendentes podem ser recusadas.')
+                )
+
+            if not motivo_analise or not motivo_analise.strip():
+                raise ValidationError(
+                    _('Informe o motivo da recusa.')
+                )
+
+            reembolso.status = StatusReembolso.RECUSADO
+            reembolso.analisado_por = analisado_por
+            reembolso.motivo_analise = motivo_analise.strip()
+            reembolso.save(update_fields=[
+                'status',
+                'analisado_por',
+                'motivo_analise',
+                'atualizado_em',
+            ])
+
+            inscricao = reembolso.pagamento.cobranca.inscricao
 
             ServicoNotificacao.notificar_participante(
                 destinatario=inscricao.usuario,
-                assunto=f'Reembolso Concluído - {inscricao.evento.nome}',
-                mensagem=(f'Olá {inscricao.usuario.nome_completo},\n\nSeu reembolso no valor de R$ {valor_reembolso:.2f} foi processado com sucesso.\nIdentificador do estorno: {resultado.transacao_reembolso_id}'),
+                assunto=f'Reembolso recusado - {inscricao.evento.nome}',
+                mensagem=(
+                    'Sua solicitação de reembolso foi recusada.\n\n'
+                    f'Motivo: {reembolso.motivo_analise}'
+                ),
             )
-            logger.info(f'Reembolso #{reembolso.id} concluído para pagamento #{pagamento.id}.')
-        else:
-            reembolso.status = StatusReembolso.RECUSADO
-            reembolso.save(update_fields=['status'])
-            logger.error(f'Falha ao processar estorno no gateway: {resultado.mensagem_erro}')
 
-        return reembolso
+            logger.info(
+                'Reembolso #%s recusado por %s.',
+                reembolso.id,
+                analisado_por,
+            )
+
+            return reembolso

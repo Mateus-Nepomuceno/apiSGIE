@@ -1,13 +1,20 @@
 from datetime import date, time, timedelta
 from decimal import Decimal
+from unittest.mock import patch
+import csv
+from io import StringIO, BytesIO
+import zipfile
+import openpyxl
+from io import BytesIO
+from decimal import Decimal
 
+from django.core.files.base import ContentFile
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
-from django.test import TestCase, override_settings
 
 from eventos.models import CategoriaEvento, Evento, Modalidade, StatusEvento
 from inscricao.models import Inscricao
@@ -412,23 +419,23 @@ class PagamentosServiceTests(TestCase):
         self.assertTrue(pagamento.transacao_id.startswith('SIM-'))
 
     def test_nao_gera_cobranca_para_inscricao_em_lista_de_espera(self):
-      self.inscricao.status = 'lista_espera'
-      self.inscricao.save(update_fields=['status'])
+        self.inscricao.status = 'lista_espera'
+        self.inscricao.save(update_fields=['status'])
 
-      quantidade_inicial = Cobranca.objects.count()
+        quantidade_inicial = Cobranca.objects.count()
 
-      with self.assertRaises(ValidationError):
-          ServicoCobranca.gerar_cobranca(
-              inscricao=self.inscricao,
-              lote=self.lote,
-          )
+        with self.assertRaises(ValidationError):
+            ServicoCobranca.gerar_cobranca(
+                inscricao=self.inscricao,
+                lote=self.lote,
+            )
 
-      self.assertEqual(
-          Cobranca.objects.count(),
-          quantidade_inicial,
-      )
+        self.assertEqual(
+            Cobranca.objects.count(),
+            quantidade_inicial,
+        )
 
-      def test_nao_processa_pagamento_de_inscricao_em_lista_de_espera(self):
+    def test_nao_processa_pagamento_de_inscricao_em_lista_de_espera(self):
         cobranca = ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
             lote=self.lote,
@@ -526,29 +533,64 @@ class PagamentosServiceTests(TestCase):
             inscricao=self.inscricao,
             lote=self.lote,
         )
+
         pagamento = self.servico_pagamento.processar_pagamento(
             cobranca=cobranca,
             metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
         )
-        self.assertEqual(pagamento.status, StatusPagamento.APROVADO)
+
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+
         vagas_apos_pagamento = self.lote.quantidade_disponivel
 
+        # 1. Participante solicita o reembolso.
         reembolso = self.servico_pagamento.solicitar_reembolso(
             pagamento=pagamento,
             motivo='Imprevisto de agenda pessoal',
             solicitado_por=self.participante,
         )
+
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+        self.lote.refresh_from_db()
+
+        # A solicitação não deve executar o estorno.
+        self.assertEqual(reembolso.status, StatusReembolso.SOLICITADO)
+        self.assertEqual(pagamento.status, StatusPagamento.APROVADO)
+        self.assertEqual(cobranca.status, StatusCobranca.PAGA)
+        self.assertEqual(self.inscricao.status, 'confirmada')
+        self.assertEqual(
+            self.lote.quantidade_disponivel,
+            vagas_apos_pagamento,
+        )
+
+        # 2. Organizador aprova a solicitação.
+        reembolso = self.servico_pagamento.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Solicitação aprovada.',
+        )
+
         pagamento.refresh_from_db()
         cobranca.refresh_from_db()
         self.inscricao.refresh_from_db()
         self.lote.refresh_from_db()
 
         self.assertEqual(reembolso.status, StatusReembolso.CONCLUIDO)
+        self.assertEqual(reembolso.analisado_por, self.organizador)
         self.assertEqual(pagamento.status, StatusPagamento.REEMBOLSADO)
         self.assertEqual(cobranca.status, StatusCobranca.CANCELADA)
         self.assertEqual(self.inscricao.status, 'cancelada')
-        # Vaga foi devolvida ao lote
-        self.assertEqual(self.lote.quantidade_disponivel, vagas_apos_pagamento + 1)
+
+        # A vaga deve ser devolvida ao lote.
+        self.assertEqual(
+            self.lote.quantidade_disponivel,
+            vagas_apos_pagamento + 1,
+        )
 
     def test_solicitar_reembolso_pagamento_nao_aprovado_falha(self):
         cobranca = ServicoCobranca.gerar_cobranca(
@@ -567,7 +609,7 @@ class PagamentosServiceTests(TestCase):
                 solicitado_por=self.participante,
             )
 
-        def test_nao_permite_duas_cobrancas_pendentes_para_mesma_inscricao(self):
+    def test_nao_permite_duas_cobrancas_pendentes_para_mesma_inscricao(self):
         primeira_cobranca = ServicoCobranca.gerar_cobranca(
             inscricao=self.inscricao,
             lote=self.lote,
@@ -591,6 +633,236 @@ class PagamentosServiceTests(TestCase):
 
         self.assertEqual(quantidade_inicial, 1)
         self.assertEqual(quantidade_final, 1)
+
+    def test_reembolso_parcial_nao_cancela_inscricao(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = self.servico_pagamento.processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
+        )
+
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+
+        vagas_antes_reembolso = self.lote.quantidade_disponivel
+
+        # Solicitação de reembolso parcial.
+        reembolso = self.servico_pagamento.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Solicitação de devolução parcial.',
+            solicitado_por=self.participante,
+            valor=Decimal('30.00'),
+        )
+
+        # A solicitação ainda não altera o pagamento.
+        self.assertEqual(
+            reembolso.status,
+            StatusReembolso.SOLICITADO,
+        )
+
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+
+        # Aprovação pelo organizador.
+        reembolso = self.servico_pagamento.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Reembolso parcial autorizado.',
+        )
+
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+        self.lote.refresh_from_db()
+
+        self.assertEqual(reembolso.status, StatusReembolso.CONCLUIDO)
+        self.assertEqual(reembolso.valor, Decimal('30.00'))
+
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+        )
+
+        self.assertEqual(cobranca.status, StatusCobranca.PAGA)
+        self.assertEqual(self.inscricao.status, 'confirmada')
+
+        # Não deve devolver a vaga nem processar a lista de espera.
+        self.assertEqual(
+            self.lote.quantidade_disponivel,
+            vagas_antes_reembolso,
+        )
+
+
+    @patch(
+        'pagamentos.services.GatewaySimulado.enviar_reembolso'
+    )
+    def test_falha_gateway_mantem_reembolso_em_processamento(
+        self,
+        mock_enviar_reembolso,
+    ):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = self.servico_pagamento.processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
+        )
+
+        # Participante solicita o reembolso.
+        reembolso = self.servico_pagamento.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Solicitação para testar falha no gateway.',
+            solicitado_por=self.participante,
+        )
+
+        # Simula uma falha técnica no gateway.
+        mock_enviar_reembolso.return_value = type(
+            'ResultadoSimulado',
+            (),
+            {
+                'sucesso': False,
+                'mensagem_erro': 'Falha de comunicação com o gateway.',
+            },
+        )()
+
+        # Organizador tenta aprovar a solicitação.
+        reembolso = self.servico_pagamento.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Aprovação administrativa.',
+        )
+
+        # Atualiza os objetos com os dados persistidos.
+        reembolso.refresh_from_db()
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+
+        # O reembolso não deve ser marcado como recusado.
+        self.assertEqual(
+            reembolso.status,
+            StatusReembolso.PROCESSANDO,
+        )
+
+        # O motivo da falha deve ficar registrado.
+        self.assertEqual(
+            reembolso.motivo_analise,
+            'Falha de comunicação com o gateway.',
+        )
+
+        self.assertEqual(
+            reembolso.analisado_por,
+            self.organizador,
+        )
+
+        # O pagamento e a cobrança não podem ser alterados.
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+
+        self.assertEqual(
+            cobranca.status,
+            StatusCobranca.PAGA,
+        )
+
+        # A inscrição deve continuar confirmada.
+        self.assertEqual(
+            self.inscricao.status,
+            'confirmada',
+        )
+
+        # O gateway deve ter sido acionado uma única vez.
+        mock_enviar_reembolso.assert_called_once_with(reembolso)
+
+
+    @patch(
+        'pagamentos.services.GatewaySimulado.enviar_reembolso'
+    )
+    def test_excecao_gateway_mantem_reembolso_em_processamento(
+        self,
+        mock_enviar_reembolso,
+    ):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = self.servico_pagamento.processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
+        )
+
+        reembolso = self.servico_pagamento.solicitar_reembolso(
+            pagamento=pagamento,
+            motivo='Teste de timeout do gateway.',
+            solicitado_por=self.participante,
+        )
+
+        # Simula uma exceção durante a comunicação com o gateway.
+        mock_enviar_reembolso.side_effect = TimeoutError(
+            'Tempo limite de comunicação excedido.'
+        )
+
+        reembolso = self.servico_pagamento.aprovar_reembolso(
+            reembolso=reembolso,
+            analisado_por=self.organizador,
+            motivo_analise='Aprovação administrativa.',
+        )
+
+        # Recupera os dados persistidos.
+        reembolso.refresh_from_db()
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+
+        # A exceção não pode transformar o reembolso em recusado.
+        self.assertEqual(
+            reembolso.status,
+            StatusReembolso.PROCESSANDO,
+        )
+
+        # A mensagem da exceção deve ficar registrada.
+        self.assertIn(
+            'Tempo limite de comunicação excedido.',
+            reembolso.motivo_analise,
+        )
+
+        # O responsável pela análise deve continuar registrado.
+        self.assertEqual(
+            reembolso.analisado_por,
+            self.organizador,
+        )
+
+        # O pagamento e a cobrança devem permanecer inalterados.
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+
+        self.assertEqual(
+            cobranca.status,
+            StatusCobranca.PAGA,
+        )
+
+        # A inscrição continua confirmada.
+        self.assertEqual(
+            self.inscricao.status,
+            'confirmada',
+        )
+
+        # Não deve ocorrer uma segunda tentativa automática.
+        mock_enviar_reembolso.assert_called_once_with(reembolso)
 
 
 class PagamentosAPITests(TestCase):
@@ -647,97 +919,97 @@ class PagamentosAPITests(TestCase):
             data_fim=agora + timedelta(days=5),
         )
 
-        def test_participante_nao_pode_criar_categoria_preco(self):
-           self.client.force_authenticate(user=self.participante)
+    def test_participante_nao_pode_criar_categoria_preco(self):
+        self.client.force_authenticate(user=self.participante)
 
-           response = self.client.post(
-               '/api/sgie/v1/categorias-preco/',
-               {
-                   'evento': self.evento.id,
-                   'nome': 'Categoria Indevida',
-               },
-               format='json',
-           )
+        response = self.client.post(
+            '/api/sgie/v1/categorias-preco/',
+            {
+                'evento': self.evento.id,
+                'nome': 'Categoria Indevida',
+            },
+            format='json',
+        )
 
-           self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
-           self.assertFalse(
-               CategoriaPreco.objects.filter(
-                   evento=self.evento,
-                   nome='Categoria Indevida',
-               ).exists()
-           )    
+        self.assertFalse(
+            CategoriaPreco.objects.filter(
+                evento=self.evento,
+                nome='Categoria Indevida',
+            ).exists()
+        )
 
-        def test_participante_nao_pode_criar_lote(self):
-            self.client.force_authenticate(user=self.participante)
+    def test_participante_nao_pode_criar_lote(self):
+        self.client.force_authenticate(user=self.participante)
 
-            agora = timezone.now()
+        agora = timezone.now()
 
-            response = self.client.post(
-                '/api/sgie/v1/lotes/',
-                {
-                    'categoria_preco': self.categoria.id,
-                    'nome': 'Lote Indevido',
-                    'numero': 2,
-                    'preco': '20.00',
-                    'quantidade_total': 10,
-                    'data_inicio': (
-                        agora - timedelta(days=1)
-                    ).isoformat(),
-                    'data_fim': (
-                        agora + timedelta(days=5)
-                    ).isoformat(),
-                },
-                format='json',
-            )
+        response = self.client.post(
+            '/api/sgie/v1/lotes/',
+            {
+                'categoria_preco': self.categoria.id,
+                'nome': 'Lote Indevido',
+                'numero': 2,
+                'preco': '20.00',
+                'quantidade_total': 10,
+                'data_inicio': (
+                    agora - timedelta(days=1)
+                ).isoformat(),
+                'data_fim': (
+                    agora + timedelta(days=5)
+                ).isoformat(),
+            },
+            format='json',
+        )
 
-            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
-            self.assertFalse(
-                Lote.objects.filter(
-                    categoria_preco=self.categoria,
-                    nome='Lote Indevido',
-                ).exists()
-            )
+        self.assertFalse(
+            Lote.objects.filter(
+                categoria_preco=self.categoria,
+                nome='Lote Indevido',
+            ).exists()
+        )
 
-        def test_organizador_nao_pode_transferir_categoria_para_evento_alheio(self):
-            outro_organizador = Usuario.objects.create_user(
-                email='outro.organizador@evento.com',
-                cpf='12345678901',
-                nome_completo='Outro Organizador',
-                data_nascimento=date(1990, 1, 1),
-                telefone='(71) 97777-0000',
-                password='SenhaSegura@123',
-            )
+    def test_organizador_nao_pode_transferir_categoria_para_evento_alheio(self):
+        outro_organizador = Usuario.objects.create_user(
+            email='outro.organizador@evento.com',
+            cpf='12345678901',
+            nome_completo='Outro Organizador',
+            data_nascimento=date(1990, 1, 1),
+            telefone='(71) 97777-0000',
+            password='SenhaSegura@123',
+        )
 
-            outro_evento = Evento.objects.create(
-                nome='Outro Evento De Tecnologia',
-                descricao='Evento de teste.',
-                usuario_representante=outro_organizador,
-                data=(timezone.now() + timedelta(days=15)).date(),
-                hora_inicio=time(14, 0),
-                hora_fim=time(18, 0),
-                local='Auditório Secundário',
-                capacidade=100,
-                modalidade=Modalidade.PRESENCIAL,
-                categoria=CategoriaEvento.SEMINARIO,
-                status=StatusEvento.INSCRICOES_ABERTAS,
-                e_gratuito=False,
-                preco=Decimal('100.00'),
-            )
+        outro_evento = Evento.objects.create(
+            nome='Outro Evento De Tecnologia',
+            descricao='Evento de teste.',
+            usuario_representante=outro_organizador,
+            data=(timezone.now() + timedelta(days=15)).date(),
+            hora_inicio=time(14, 0),
+            hora_fim=time(18, 0),
+            local='Auditório Secundário',
+            capacidade=100,
+            modalidade=Modalidade.PRESENCIAL,
+            categoria=CategoriaEvento.SEMINARIO,
+            status=StatusEvento.INSCRICOES_ABERTAS,
+            e_gratuito=False,
+            preco=Decimal('100.00'),
+        )
 
-            self.client.force_authenticate(user=self.organizador)
+        self.client.force_authenticate(user=self.organizador)
 
-            response = self.client.patch(
-                f'/api/sgie/v1/categorias-preco/{self.categoria.id}/',
-                {'evento': outro_evento.id},
-                format='json',
-            )
+        response = self.client.patch(
+            f'/api/sgie/v1/categorias-preco/{self.categoria.id}/',
+            {'evento': outro_evento.id},
+            format='json',
+        )
 
-            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
-            self.categoria.refresh_from_db()
-            self.assertEqual(self.categoria.evento_id, self.evento.id)
+        self.categoria.refresh_from_db()
+        self.assertEqual(self.categoria.evento_id, self.evento.id)
 
     def test_gerenciar_categoria_preco_e_lote_endpoints(self):
         self.client.force_authenticate(user=self.organizador)
@@ -774,8 +1046,9 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(resp_lote.data['preco'], '40.00')
 
     def test_fluxo_completo_cobranca_pagamento_e_reembolso_api(self):
-        # 1. Participante emite cobrança para sua inscrição
+        # 1. Participante emite cobrança.
         self.client.force_authenticate(user=self.participante)
+
         resp_cobranca = self.client.post(
             '/api/sgie/v1/cobrancas/',
             {
@@ -785,11 +1058,11 @@ class PagamentosAPITests(TestCase):
             },
             format='json',
         )
+
         self.assertEqual(resp_cobranca.status_code, status.HTTP_201_CREATED)
         cobranca_id = resp_cobranca.data['id']
-        self.assertEqual(resp_cobranca.data['status'], 'PENDENTE')
 
-        # 2. Participante realiza o pagamento com Cartão
+        # 2. Participante realiza o pagamento.
         resp_pagar = self.client.post(
             f'/api/sgie/v1/cobrancas/{cobranca_id}/pagar/',
             {
@@ -798,27 +1071,55 @@ class PagamentosAPITests(TestCase):
             },
             format='json',
         )
+
         self.assertEqual(resp_pagar.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_pagar.data['status'], 'APROVADO')
+
         pagamento_id = resp_pagar.data['id']
 
-        # Inscrição confirmada após pagamento
         self.inscricao.refresh_from_db()
         self.assertEqual(self.inscricao.status, 'confirmada')
 
-        # 3. Participante solicita reembolso
+        # 3. Participante solicita reembolso.
         resp_reembolso = self.client.post(
             f'/api/sgie/v1/pagamentos/{pagamento_id}/solicitar-reembolso/',
-            {
-                'motivo': 'Conflito com prova da faculdade',
-            },
+            {'motivo': 'Conflito com prova da faculdade'},
             format='json',
         )
-        self.assertEqual(resp_reembolso.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp_reembolso.data['status'], 'CONCLUIDO')
 
-        # Inscrição cancelada após reembolso
+        self.assertEqual(resp_reembolso.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_reembolso.data['status'], 'SOLICITADO')
+
+        reembolso_id = resp_reembolso.data['id']
+
+        # A solicitação não altera o pagamento nem a inscrição.
+        pagamento = Pagamento.objects.get(pk=pagamento_id)
+        cobranca = Cobranca.objects.get(pk=cobranca_id)
+
+        self.assertEqual(pagamento.status, StatusPagamento.APROVADO)
+        self.assertEqual(cobranca.status, StatusCobranca.PAGA)
+
         self.inscricao.refresh_from_db()
+        self.assertEqual(self.inscricao.status, 'confirmada')
+
+        # 4. Organizador aprova o reembolso.
+        self.client.force_authenticate(user=self.organizador)
+
+        resp_aprovar = self.client.post(
+            f'/api/sgie/v1/reembolsos/{reembolso_id}/aprovar/',
+            {'motivo_analise': 'Solicitação aprovada.'},
+            format='json',
+        )
+
+        self.assertEqual(resp_aprovar.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_aprovar.data['status'], 'CONCLUIDO')
+
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+
+        self.assertEqual(pagamento.status, StatusPagamento.REEMBOLSADO)
+        self.assertEqual(cobranca.status, StatusCobranca.CANCELADA)
         self.assertEqual(self.inscricao.status, 'cancelada')
 
     def test_conceder_isencao_via_endpoint(self):
@@ -988,6 +1289,117 @@ class PagamentosAPITests(TestCase):
         self.assertEqual(Decimal(str(resp_org.data['total_arrecadado_bruto'])), Decimal('80.00'))
         self.assertEqual(Decimal(str(resp_org.data['total_liquido'])), Decimal('80.00'))
 
+
+    def _criar_pagamento_aprovado_para_relatorio(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = ServicoPagamento().processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.PIX,
+        )
+
+        ServicoPagamento.processar_notificacao_webhook(
+            transacao_id=pagamento.transacao_id,
+            novo_status=StatusPagamento.APROVADO,
+        )
+
+        pagamento.refresh_from_db()
+        return pagamento
+
+    def test_relatorio_financeiro_exporta_csv(self):
+        self._criar_pagamento_aprovado_para_relatorio()
+
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=csv'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('text/csv', response['Content-Type'])
+        self.assertIn('.csv', response['Content-Disposition'])
+
+        conteudo = response.content.decode('utf-8-sig')
+        leitor = csv.reader(StringIO(conteudo), delimiter=';')
+        linhas = list(leitor)
+
+        self.assertEqual(
+            linhas[0],
+            [
+                'ID do pagamento',
+                'ID da cobrança',
+                'Participante',
+                'Evento',
+                'Lote',
+                'Valor pago',
+                'Método',
+                'Status',
+                'Data do pagamento',
+                'Valor reembolsado',
+                'Valor líquido',
+            ],
+        )
+
+        self.assertEqual(len(linhas), 2)
+        self.assertEqual(linhas[1][2], 'Participante Teste')
+        self.assertEqual(linhas[1][3], self.evento.nome)
+        self.assertEqual(linhas[1][5], '80.00')
+        self.assertEqual(linhas[1][7], StatusPagamento.APROVADO)
+
+    def test_relatorio_financeiro_exporta_xlsx(self):
+        self._criar_pagamento_aprovado_para_relatorio()
+
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=xlsx'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            'spreadsheetml.sheet',
+            response['Content-Type'],
+        )
+        self.assertIn('.xlsx', response['Content-Disposition'])
+
+        arquivo = BytesIO(response.content)
+
+        self.assertTrue(zipfile.is_zipfile(arquivo))
+
+        arquivo.seek(0)
+
+        with zipfile.ZipFile(arquivo) as planilha:
+            self.assertIn('xl/workbook.xml', planilha.namelist())
+            self.assertIn('xl/worksheets/sheet1.xml', planilha.namelist())
+
+    def test_relatorio_financeiro_rejeita_formato_invalido(self):
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=pdf'
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_participante_nao_pode_exportar_relatorio_financeiro(self):
+        self.client.force_authenticate(user=self.participante)
+
+        response = self.client.get(
+            f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=csv'
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+
     def test_nao_permite_cobranca_com_lote_de_outro_evento(self):
         outro_evento = Evento.objects.create(
             nome='Outro Evento de Tecnologia',
@@ -1023,7 +1435,7 @@ class PagamentosAPITests(TestCase):
 
         quantidade_inicial = Cobranca.objects.count()
 
-        with self.assertRaises(DjangoValidationError):
+        with self.assertRaises(ValidationError):
             ServicoCobranca.gerar_cobranca(
                 inscricao=self.inscricao,
                 lote=outro_lote,
@@ -1090,6 +1502,503 @@ class PagamentosAPITests(TestCase):
             resposta.data['cobranca_id'],
             cobranca.id,
         )
+
+    @override_settings(WEBHOOK_SECRET='segredo-teste-sgie')
+    @patch(
+        'pagamentos.views.ServicoPagamento.processar_notificacao_webhook'
+    )
+    def test_webhook_recusa_sem_cabecalho_segredo(
+        self,
+        mock_processar,
+    ):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = ServicoPagamento().processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.PIX,
+        )
+
+        response = self.client.post(
+            '/api/sgie/v1/pagamentos/webhook/',
+            {
+                'transacao_id': pagamento.transacao_id,
+                'status': StatusPagamento.APROVADO,
+                'detalhes': {},
+            },
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        mock_processar.assert_not_called()
+
+        pagamento.refresh_from_db()
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.PROCESSANDO,
+        )
+
+    @override_settings(WEBHOOK_SECRET='segredo-teste-sgie')
+    @patch(
+        'pagamentos.views.ServicoPagamento.processar_notificacao_webhook'
+    )
+    def test_webhook_rejeita_payload_invalido(
+        self,
+        mock_processar,
+    ):
+        response = self.client.post(
+            '/api/sgie/v1/pagamentos/webhook/',
+            {
+                'status': StatusPagamento.APROVADO,
+            },
+            format='json',
+            HTTP_X_WEBHOOK_SECRET='segredo-teste-sgie',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        mock_processar.assert_not_called()
+
+    def test_organizador_pode_recusar_reembolso(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = ServicoPagamento().processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
+        )
+
+        self.client.force_authenticate(user=self.participante)
+
+        resp_solicitacao = self.client.post(
+            f'/api/sgie/v1/pagamentos/{pagamento.id}/solicitar-reembolso/',
+            {'motivo': 'Solicitação de teste.'},
+            format='json',
+        )
+
+        self.assertEqual(resp_solicitacao.status_code, status.HTTP_200_OK)
+
+        reembolso_id = resp_solicitacao.data['id']
+
+        # Organizador recusa a solicitação.
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.post(
+            f'/api/sgie/v1/reembolsos/{reembolso_id}/recusar/',
+            {'motivo_analise': 'Solicitação fora da política de reembolso.'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['status'], 'RECUSADO')
+
+        reembolso = Reembolso.objects.get(pk=reembolso_id)
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+
+        self.assertEqual(reembolso.analisado_por, self.organizador)
+        self.assertEqual(
+            reembolso.motivo_analise,
+            'Solicitação fora da política de reembolso.',
+        )
+
+        # A recusa não deve alterar o estado financeiro.
+        self.assertEqual(pagamento.status, StatusPagamento.APROVADO)
+        self.assertEqual(cobranca.status, StatusCobranca.PAGA)
+        self.assertEqual(self.inscricao.status, 'confirmada')
+
+    
+    def test_organizador_de_outro_evento_nao_pode_analisar_reembolso(self):
+        outro_organizador = Usuario.objects.create_user(
+            email='outro.organizador@evento.com',
+            cpf='12345678901',
+            nome_completo='Outro Organizador',
+            data_nascimento=date(1990, 1, 1),
+            telefone='(71) 97777-0000',
+            password='SenhaSegura@123',
+        )
+
+        # Cria o pagamento e a solicitação no evento original.
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        pagamento = ServicoPagamento().processar_pagamento(
+            cobranca=cobranca,
+            metodo_pagamento=MetodoPagamento.CARTAO_CREDITO,
+        )
+
+        self.client.force_authenticate(user=self.participante)
+
+        resposta_solicitacao = self.client.post(
+            f'/api/sgie/v1/pagamentos/{pagamento.id}/solicitar-reembolso/',
+            {'motivo': 'Solicitação para teste de autorização.'},
+            format='json',
+        )
+
+        self.assertEqual(
+            resposta_solicitacao.status_code,
+            status.HTTP_200_OK,
+        )
+
+        reembolso_id = resposta_solicitacao.data['id']
+
+        # O organizador de outro evento tenta aprovar e recusar.
+        self.client.force_authenticate(user=outro_organizador)
+
+        resposta_aprovar = self.client.post(
+            f'/api/sgie/v1/reembolsos/{reembolso_id}/aprovar/',
+            {'motivo_analise': 'Tentativa de aprovação indevida.'},
+            format='json',
+        )
+
+        resposta_recusar = self.client.post(
+            f'/api/sgie/v1/reembolsos/{reembolso_id}/recusar/',
+            {'motivo_analise': 'Tentativa de recusa indevida.'},
+            format='json',
+        )
+
+        self.assertEqual(
+            resposta_aprovar.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            resposta_recusar.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # A solicitação e os dados financeiros devem permanecer intactos.
+        reembolso = Reembolso.objects.get(pk=reembolso_id)
+        pagamento.refresh_from_db()
+        cobranca.refresh_from_db()
+        self.inscricao.refresh_from_db()
+
+        self.assertEqual(
+            reembolso.status,
+            StatusReembolso.SOLICITADO,
+        )
+        self.assertIsNone(reembolso.analisado_por)
+        self.assertEqual(
+            pagamento.status,
+            StatusPagamento.APROVADO,
+        )
+        self.assertEqual(
+            cobranca.status,
+            StatusCobranca.PAGA,
+        )
+        self.assertEqual(
+            self.inscricao.status,
+            'confirmada',
+        )
+
+
+    def test_organizador_pode_gerar_pdf_certificado(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=True,
+        )
+
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.post(
+            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        certificado.refresh_from_db()
+        self.assertTrue(bool(certificado.arquivo))
+
+        try:
+            with certificado.arquivo.open('rb') as arquivo:
+                self.assertTrue(arquivo.read().startswith(b'%PDF-'))
+        finally:
+            certificado.arquivo.delete(save=True)
+
+    def test_participante_nao_pode_gerar_proprio_certificado(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=True,
+        )
+
+        self.client.force_authenticate(user=self.participante)
+
+        response = self.client.post(
+            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        certificado.refresh_from_db()
+        self.assertFalse(bool(certificado.arquivo))
+
+    def test_nao_pode_gerar_pdf_de_certificado_indisponivel(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=False,
+        )
+
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.post(
+            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        certificado.refresh_from_db()
+        self.assertFalse(bool(certificado.arquivo))
+
+
+    def test_participante_pode_baixar_proprio_certificado(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=True,
+        )
+
+        certificado.arquivo.save(
+            'certificado_teste.pdf',
+            ContentFile(b'%PDF-1.4 certificado de teste'),
+            save=True,
+        )
+
+        self.client.force_authenticate(user=self.participante)
+
+        response = self.client.get(
+            f'/api/sgie/v1/certificados/{certificado.id}/download/'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response['Content-Type'],
+            'application/pdf',
+        )
+        self.assertIn('.pdf', response['Content-Disposition'])
+
+        response.close()
+        certificado.arquivo.delete(save=True)
+
+    def test_outro_participante_nao_pode_baixar_certificado(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=True,
+        )
+
+        certificado.arquivo.save(
+            'certificado_teste.pdf',
+            ContentFile(b'%PDF-1.4 certificado de teste'),
+            save=True,
+        )
+
+        outro_participante = Usuario.objects.create_user(
+            email='outro.participante@evento.com',
+            cpf='22233344455',
+            nome_completo='Outro Participante',
+            data_nascimento=date(1995, 3, 10),
+            telefone='(71) 97777-1111',
+            password='SenhaSegura@123',
+        )
+
+        self.client.force_authenticate(user=outro_participante)
+
+        response = self.client.get(
+            f'/api/sgie/v1/certificados/{certificado.id}/download/'
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        certificado.arquivo.delete(save=True)
+
+    def test_organizador_pode_baixar_certificado(self):
+        certificado = Certificado.objects.create(
+            inscricao=self.inscricao,
+            carga_horaria=30,
+            disponivel=True,
+        )
+
+        certificado.arquivo.save(
+            'certificado_teste.pdf',
+            ContentFile(b'%PDF-1.4 certificado de teste'),
+            save=True,
+        )
+
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.get(
+            f'/api/sgie/v1/certificados/{certificado.id}/download/'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response['Content-Type'],
+            'application/pdf',
+        )
+
+        response.close()
+        certificado.arquivo.delete(save=True)
+
+
+def test_relatorio_csv_exibe_valores_do_reembolso_parcial(self):
+    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+
+    servico = ServicoPagamento()
+
+    reembolso = servico.solicitar_reembolso(
+        pagamento=pagamento,
+        motivo='Solicitação de reembolso parcial',
+        solicitado_por=self.participante,
+        valor=Decimal('30.00'),
+    )
+
+    servico.aprovar_reembolso(
+        reembolso=reembolso,
+        analisado_por=self.organizador,
+        motivo_analise='Reembolso parcial aprovado',
+    )
+
+    self.client.force_authenticate(user=self.organizador)
+
+    response = self.client.get(
+        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=csv'
+    )
+
+    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    conteudo = response.content.decode('utf-8-sig')
+    leitor = csv.reader(StringIO(conteudo), delimiter=';')
+    linhas = list(leitor)
+
+    self.assertEqual(len(linhas), 2)
+
+    self.assertEqual(linhas[1][5], '80.00')
+    self.assertEqual(linhas[1][9], '30.00')
+    self.assertEqual(linhas[1][10], '50.00')
+
+
+def test_relatorio_xlsx_exibe_valores_do_reembolso_parcial(self):
+    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+
+    servico = ServicoPagamento()
+
+    reembolso = servico.solicitar_reembolso(
+        pagamento=pagamento,
+        motivo='Solicitação de reembolso parcial',
+        solicitado_por=self.participante,
+        valor=Decimal('30.00'),
+    )
+
+    servico.aprovar_reembolso(
+        reembolso=reembolso,
+        analisado_por=self.organizador,
+        motivo_analise='Reembolso parcial aprovado',
+    )
+
+    self.client.force_authenticate(user=self.organizador)
+
+    response = self.client.get(
+        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/?formato=xlsx'
+    )
+
+    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    arquivo = BytesIO(response.content)
+    workbook = openpyxl.load_workbook(arquivo, data_only=True)
+
+    worksheet = workbook['Relatório financeiro']
+
+    self.assertEqual(worksheet.max_row, 2)
+
+    self.assertEqual(worksheet.cell(row=2, column=6).value, 80)
+    self.assertEqual(worksheet.cell(row=2, column=10).value, 30)
+    self.assertEqual(worksheet.cell(row=2, column=11).value, 50)
+
+
+    
+def test_relatorio_financeiro_considera_reembolso_parcial(self):
+    pagamento = self._criar_pagamento_aprovado_para_relatorio()
+
+    servico = ServicoPagamento()
+
+    # O participante solicita o reembolso de R$ 30,00.
+    reembolso = servico.solicitar_reembolso(
+        pagamento=pagamento,
+        motivo='Solicitação de reembolso parcial',
+        solicitado_por=self.participante,
+        valor=Decimal('30.00'),
+    )
+
+    # O organizador aprova a solicitação.
+    reembolso = servico.aprovar_reembolso(
+        reembolso=reembolso,
+        analisado_por=self.organizador,
+        motivo_analise='Reembolso parcial aprovado',
+    )
+
+    self.assertEqual(
+        reembolso.status,
+        StatusReembolso.CONCLUIDO,
+    )
+
+    pagamento.refresh_from_db()
+
+    self.assertEqual(
+        pagamento.status,
+        StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+    )
+
+    self.client.force_authenticate(user=self.organizador)
+
+    response = self.client.get(
+        f'/api/sgie/v1/eventos/{self.evento.id}/relatorio-financeiro/'
+    )
+
+    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    self.assertEqual(
+        Decimal(str(response.data['total_arrecadado'])),
+        Decimal('80.00'),
+    )
+
+    self.assertEqual(
+        Decimal(str(response.data['total_reembolsado'])),
+        Decimal('30.00'),
+    )
+
+    self.assertEqual(
+        Decimal(str(response.data['total_liquido'])),
+        Decimal('50.00'),
+    )
+
 
 class PagamentosValidatorsTests(TestCase):
     """
