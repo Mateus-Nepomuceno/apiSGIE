@@ -1,17 +1,18 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
-from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from eventos.models import Evento
+from pagamentos.services import ServicoCobranca
 
 from .models import Inscricao
 from .permissions import IsDonoDaInscricao, IsOrganizadorDoEvento
 from .serializers import InscricaoSerializer, MinhaInscricaoSerializer, ParticipanteSerializer
-from .services import processar_fila_espera
 
 
 class InscricaoViewSet(viewsets.ModelViewSet):
@@ -47,31 +48,59 @@ class InscricaoViewSet(viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
-        if serializer.is_valid():
-            evento = serializer.validated_data['evento']
 
-            inscricoes_ocupadas = Inscricao.objects.filter(evento=evento, status__in=['confirmada', 'pendente_pagamento']).count()
+        if not serializer.is_valid():
+            return Response(
+                serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-            status_inscricao = 'confirmada'
+        evento = serializer.validated_data['evento']
 
-            if inscricoes_ocupadas >= evento.capacidade:
-                status_inscricao = 'lista_espera'
-            elif not evento.e_gratuito:
-                status_inscricao = 'pendente_pagamento'
+        inscricoes_ocupadas = Inscricao.objects.filter(
+            evento=evento,
+            status__in=['confirmada', 'pendente_pagamento'],
+        ).count()
 
-            inscricao = serializer.save(usuario=request.user, status=status_inscricao)
+        status_inscricao = 'confirmada'
 
-            return Response({'mensagem': 'Inscrição processada com sucesso.', 'status': inscricao.status, 'inscricao_id': inscricao.id}, status=status.HTTP_201_CREATED)
+        if inscricoes_ocupadas >= evento.capacidade:
+            status_inscricao = 'lista_espera'
+        elif not evento.e_gratuito:
+            status_inscricao = 'pendente_pagamento'
 
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            with transaction.atomic():
+                inscricao = serializer.save(
+                    usuario=request.user,
+                    status=status_inscricao,
+                )
 
-    def perform_destroy(self, instance):
-        instance.status = 'cancelada'
-        instance.save()
-        processar_fila_espera(instance.evento)
+                cobranca = None
 
-    @action(detail=False, methods=['get'], url_path='minhas')
-    def minhas(self, request):
+                if status_inscricao == 'pendente_pagamento':
+                    cobranca = ServicoCobranca.gerar_cobranca(
+                        inscricao=inscricao,
+                    )
+
+        except DjangoValidationError as exc:
+            return Response(
+                {'detail': exc.messages},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        dados_resposta = {
+            'mensagem': 'Inscrição processada com sucesso.',
+            'status': inscricao.status,
+            'inscricao_id': inscricao.id,
+            'cobranca_id': cobranca.id if cobranca else None,
+        }
+
+        return Response(
+            dados_resposta,
+            status=status.HTTP_201_CREATED,
+        )
+
         """
         Lista as inscrições do participante autenticado (página
         "Minhas inscrições e ingresso" do módulo de Inscrições).
