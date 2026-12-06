@@ -381,6 +381,7 @@ class SubmissaoService:
         # 1. Candidatos vinculados ao evento
         candidatos = AvaliadorEvento.objects.filter(
             evento=submissao.evento,
+            avaliador__ativo=True,
         ).select_related('avaliador__usuario')
 
         # 2. Exclui autores (principal + coautores)
