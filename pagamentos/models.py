@@ -30,6 +30,10 @@ class StatusPagamento(models.TextChoices):
     RECUSADO = 'RECUSADO', _('Recusado')
     CANCELADO = 'CANCELADO', _('Cancelado')
     REEMBOLSADO = 'REEMBOLSADO', _('Reembolsado')
+    PARCIALMENTE_REEMBOLSADO = (
+        'PARCIALMENTE_REEMBOLSADO',
+        _('Parcialmente Reembolsado'),
+    )
 
 
 class StatusReembolso(models.TextChoices):
@@ -222,7 +226,7 @@ class Cobranca(ModeloUUID):
     )
     status = models.CharField(
         _('Status da Cobrança'),
-        max_length=20,
+        max_length=30,
         choices=StatusCobranca.choices,
         default=StatusCobranca.PENDENTE,
     )
@@ -242,6 +246,13 @@ class Cobranca(ModeloUUID):
         verbose_name = _('Cobrança')
         verbose_name_plural = _('Cobranças')
         ordering = ['-criado_em']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['inscricao'],
+                condition=models.Q(status='PENDENTE'),
+                name='uniq_cobranca_pendente_por_inscricao',
+            ),
+        ]
 
     def __str__(self):
         return f'Cobrança #{self.id} - Inscrição #{self.inscricao_id} ({self.status})'
@@ -349,9 +360,20 @@ class Pagamento(ModeloUUID):
     """
 
     TRANSICOES_VALIDAS = {
-        StatusPagamento.PENDENTE: {StatusPagamento.PROCESSANDO, StatusPagamento.CANCELADO},
-        StatusPagamento.PROCESSANDO: {StatusPagamento.APROVADO, StatusPagamento.RECUSADO},
-        StatusPagamento.APROVADO: {StatusPagamento.CANCELADO, StatusPagamento.REEMBOLSADO},
+        StatusPagamento.PENDENTE: {
+            StatusPagamento.PROCESSANDO,
+            StatusPagamento.CANCELADO,
+        },
+        StatusPagamento.PROCESSANDO: {
+            StatusPagamento.APROVADO,
+            StatusPagamento.RECUSADO,
+        },
+        StatusPagamento.APROVADO: {
+            StatusPagamento.CANCELADO,
+            StatusPagamento.REEMBOLSADO,
+            StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+        },
+        StatusPagamento.PARCIALMENTE_REEMBOLSADO: set(),
         StatusPagamento.RECUSADO: set(),
         StatusPagamento.CANCELADO: set(),
         StatusPagamento.REEMBOLSADO: set(),
@@ -376,7 +398,7 @@ class Pagamento(ModeloUUID):
     )
     status = models.CharField(
         _('Status do Pagamento'),
-        max_length=20,
+        max_length=24,
         choices=StatusPagamento.choices,
         default=StatusPagamento.PENDENTE,
     )
@@ -481,6 +503,14 @@ class Reembolso(ModeloUUID):
     motivo = models.TextField(
         _('Motivo do Reembolso'),
     )
+
+    motivo_analise = models.TextField(
+        _('Motivo da Análise'),
+        blank=True,
+        default='',
+        help_text=_('Justificativa administrativa para aprovação ou recusa do reembolso.'),
+    )
+
     status = models.CharField(
         _('Status do Reembolso'),
         max_length=20,
