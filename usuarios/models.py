@@ -179,7 +179,7 @@ class PerfilOrganizador(ModeloUUID):
         blank=True,
         default='',
     )
-    homologado = models.BooleanField(_('Homologado para Criar Eventos'), default=False)
+    homologado = models.BooleanField(_('Homologado para Criar Eventos'), default=True)
     atualizado_em = models.DateTimeField(_('Última Atualização'), auto_now=True)
 
     class Meta:

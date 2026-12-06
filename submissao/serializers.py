@@ -33,7 +33,7 @@ class AreaSerializer(serializers.ModelSerializer):
     class Meta:
         model = Area
         fields = ['id', 'nome', 'descricao', 'criado_em', 'atualizado_em']
-        read_only_fields = ['id', 'criado_em', 'atualizado_em']
+        read_only_fields = ['id', 'avaliador', 'criado_em', 'atualizado_em']
 
 
 class SubmissaoVersaoSerializer(serializers.ModelSerializer):
@@ -119,7 +119,8 @@ class AvaliacaoSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'criado_em', 'atualizado_em']
         extra_kwargs = {
-            'submissao': {'required': False},
+            'submissao': {'required': True},
+            'avaliador': {'read_only': True},
         }
 
 
@@ -174,6 +175,7 @@ class SubmissaoListSerializer(serializers.ModelSerializer):
     autor_nome = serializers.CharField(source='autor_principal.nome_completo', read_only=True)
     evento_nome = serializers.CharField(source='evento.nome', read_only=True)
     sem_avaliador_disponivel = serializers.BooleanField(read_only=True)
+    atribuicao_avaliacao = serializers.SerializerMethodField()
 
     class Meta:
         model = Submissao
@@ -193,7 +195,12 @@ class SubmissaoListSerializer(serializers.ModelSerializer):
             'criado_em',
             'atualizado_em',
             'sem_avaliador_disponivel',
+            'atribuicao_avaliacao',
         ]
+
+    def get_atribuicao_avaliacao(self, obj):
+        atribuicao = getattr(obj, 'atribuicao_avaliacao', None)
+        return AtribuicaoAvaliacaoSerializer(atribuicao).data if atribuicao else None
 
 
 class SubmissaoCreateUpdateSerializer(serializers.ModelSerializer):

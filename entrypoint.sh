@@ -6,6 +6,25 @@ pip install -r requirements.txt
 python manage.py collectstatic --noinput
 python manage.py migrate --noinput
 
+python manage.py shell <<'PY'
+import os
+
+from submissao.models import Area
+
+areas_iniciais = os.environ.get('AREAS_INICIAIS', '').strip()
+if areas_iniciais:
+    for registro in areas_iniciais.split('|'):
+        nome, separador, descricao = registro.partition('::')
+        nome = nome.strip()
+        if not separador or not nome:
+            raise ValueError(f'Registro de área inválido em AREAS_INICIAIS: {registro!r}')
+
+        Area.objects.get_or_create(
+            nome=nome,
+            defaults={'descricao': descricao.strip()},
+        )
+PY
+
 if [[ -n "${SUPERUSER_EMAIL:-}" ]]; then
     python manage.py shell <<'PY'
 import os
