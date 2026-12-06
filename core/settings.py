@@ -12,6 +12,8 @@ load_dotenv(BASE_DIR / '.env')
 
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'django-insecure-dev-only-secret-key-32bytes-min-length-required-for-sha256')
 
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
+
 DEBUG = int(os.environ.get('DJANGO_DEBUG', '0'))
 
 TESTING = 'test' in sys.argv
