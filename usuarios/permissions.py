@@ -5,6 +5,7 @@ from django.core.exceptions import PermissionDenied
 from django.utils.translation import gettext_lazy as _
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 
+from .models import Papel
 from .services import UsuarioService
 
 
@@ -125,8 +126,8 @@ class IsPapelContextualManagerOrReadOnly(BasePermission):
     """
     Permissão para PapelContextualViewSet (RN03, RN05):
     - Leitura aberta a todos os usuários autenticados.
-    - Modificação e exclusão restritas a organizadores homologados e staff.
-    - Criação permitida para organizadores/staff ou para solicitação própria de papéis permitidos (RF06).
+    - Modificação e exclusão restritas a staff ou a quem representa/organiza o evento-alvo.
+    - Criação permite a gestores do evento e solicitações próprias de papéis de participação (RF06).
     """
 
     message = _('Você não possui permissão para gerenciar papéis de eventos.')
@@ -137,12 +138,20 @@ class IsPapelContextualManagerOrReadOnly(BasePermission):
             return False
         if request.method in {'GET', 'HEAD', 'OPTIONS'}:
             return True
-        if request.user.is_staff or request.user.is_superuser or request.user.is_organizador():
-            return True
-        return view.action == 'create'
+        return bool(
+            request.user.is_staff
+            or request.user.is_superuser
+            or view.action in {'create', 'update', 'partial_update', 'destroy'}
+        )
 
     @override
     def has_object_permission(self, request, view, obj):
         if request.method in SAFE_METHODS:
             return True
-        return bool(request.user.is_staff or request.user.is_superuser or request.user.is_organizador())
+        if request.user.is_staff or request.user.is_superuser:
+            return True
+        if request.user.has_role(obj.evento_id, Papel.ORGANIZADOR):
+            return True
+        from eventos.models import Evento
+
+        return Evento.objects.filter(pk=obj.evento_id, usuario_representante=request.user).exists()

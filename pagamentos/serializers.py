@@ -178,8 +178,14 @@ class ConcederIsencaoInputSerializer(serializers.Serializer):
 
 class ProcessarPagamentoInputSerializer(serializers.Serializer):
     metodo = serializers.ChoiceField(choices=MetodoPagamento.choices)
+    aceite_termos = serializers.BooleanField(required=True, write_only=True)
     dados_cartao = serializers.DictField(required=False, default=dict)
     retorno_url = serializers.URLField(required=False, allow_blank=True, default='')
+
+    def validate_aceite_termos(self, value):
+        if not value:
+            raise serializers.ValidationError('É necessário aceitar os termos para continuar.')
+        return value
 
 
 class PagamentoSerializer(serializers.ModelSerializer):

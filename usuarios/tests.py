@@ -12,6 +12,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from eventos.models import CategoriaEvento, Evento, StatusEvento
 from .admin import UsuarioCreationForm
 from .models import CodigoRecuperacao, Papel, PapelContextual, PerfilOrganizador, Usuario
 from .permissions import (
@@ -420,6 +421,20 @@ class TestUsuariosAPI(TestCase):
             password=self.senha_padrao,
         )
 
+    def criar_evento(self, representante, nome='Evento Teste'):
+        return Evento.objects.create(
+            usuario_representante=representante,
+            nome=nome,
+            descricao='Evento para teste de escopo.',
+            data=timezone.localdate() + timedelta(days=30),
+            hora_inicio=timezone.now().time().replace(microsecond=0),
+            hora_fim=(timezone.now() + timedelta(hours=2)).time().replace(microsecond=0),
+            local='Auditório',
+            capacidade=50,
+            categoria=CategoriaEvento.CONGRESSO,
+            status=StatusEvento.INSCRICOES_ABERTAS,
+        )
+
     def test_jwt_obter_token_por_email(self):
         """Login com obtenção de par de tokens JWT via e-mail."""
         payload = {'identificador': self.user_1.email, 'password': self.senha_padrao}
@@ -527,11 +542,16 @@ class TestUsuariosAPI(TestCase):
         self.assertTrue(Usuario.objects.filter(email='novo.api@universidade.edu.br').exists())
 
     def test_listar_usuarios_autenticado_retorna_200(self):
-        """Usuário autenticado pode consultar listagem."""
+        """Usuário consulta somente o próprio registro; administradores veem a listagem global."""
         self.client.force_authenticate(user=self.user_1)
         response = self.client.get('/api/sgie/v1/usuarios/')
         self.assertEqual(response.status_code, 200)
-        self.assertGreaterEqual(len(response.data), 2)
+        self.assertEqual([item['id'] for item in response.data], [str(self.user_1.id)])
+
+        self.client.force_authenticate(user=self.admin_user)
+        response_admin = self.client.get('/api/sgie/v1/usuarios/')
+        self.assertEqual(response_admin.status_code, 200)
+        self.assertGreaterEqual(len(response_admin.data), 3)
 
     def test_atualizar_proprio_usuario_retorna_200(self):
         """Usuário autenticado pode atualizar seu próprio perfil."""
@@ -573,15 +593,191 @@ class TestUsuariosAPI(TestCase):
         self.assertEqual(response.data[0]['papel'], Papel.AVALIADOR)
 
     def test_dados_cadastrais_endpoint_rn06(self):
-        """Consulta do contrato de dados cadastrais para integrações."""
+        """O endpoint permite consultar a própria ficha, sem expor dados de terceiros."""
         self.client.force_authenticate(user=self.user_1)
         response_me = self.client.get('/api/sgie/v1/usuarios/dados-cadastrais/')
         self.assertEqual(response_me.status_code, 200)
         self.assertEqual(response_me.data['email'], self.user_1.email)
 
         response_other = self.client.get(f'/api/sgie/v1/usuarios/dados-cadastrais/{self.user_2.id}/')
-        self.assertEqual(response_other.status_code, 200)
-        self.assertEqual(response_other.data['email'], self.user_2.email)
+        self.assertEqual(response_other.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_admin_pode_consultar_dados_cadastrais_de_terceiro(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(f'/api/sgie/v1/usuarios/dados-cadastrais/{self.user_2.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['email'], self.user_2.email)
+
+    def test_perfil_organizador_criado_por_usuario_fica_pendente_de_homologacao(self):
+        self.client.force_authenticate(user=self.user_1)
+        response = self.client.post('/api/sgie/v1/organizadores/me/', {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(response.data['homologado'])
+        self.user_1.refresh_from_db()
+        self.assertFalse(self.user_1.is_organizador())
+
+    def test_perfil_recente_nao_habilita_autoconcessao_de_papel_organizador(self):
+        self.client.force_authenticate(user=self.user_1)
+        self.client.post('/api/sgie/v1/organizadores/me/', {}, format='json')
+
+        response = self.client.post(
+            '/api/sgie/v1/papeis-contextuais/',
+            {'usuario': self.user_1.id, 'evento_id': 100, 'papel': Papel.ORGANIZADOR},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_organizador_nao_concede_papel_em_evento_alheio_e_representante_pode(self):
+        PerfilOrganizador.objects.create(usuario=self.user_1, homologado=True)
+        evento_alheio = self.criar_evento(self.user_2, 'Evento Alheio')
+        self.client.force_authenticate(user=self.user_1)
+
+        resposta_negada = self.client.post(
+            '/api/sgie/v1/papeis-contextuais/',
+            {'usuario': self.user_2.id, 'evento_id': evento_alheio.id, 'papel': Papel.PARTICIPANTE},
+        )
+        self.assertEqual(resposta_negada.status_code, status.HTTP_400_BAD_REQUEST)
+
+        evento_proprio = self.criar_evento(self.user_1, 'Evento Próprio')
+        resposta_permitida = self.client.post(
+            '/api/sgie/v1/papeis-contextuais/',
+            {'usuario': self.user_2.id, 'evento_id': evento_proprio.id, 'papel': Papel.PARTICIPANTE},
+        )
+        self.assertEqual(resposta_permitida.status_code, status.HTTP_201_CREATED)
+
+    def test_organizador_nao_concede_papeis_privilegiados_sem_homologacao(self):
+        evento = self.criar_evento(self.user_1, 'Evento Sob Gestão')
+        self.client.force_authenticate(user=self.user_1)
+
+        for papel in (Papel.ORGANIZADOR, Papel.AVALIADOR, Papel.AUTOR):
+            with self.subTest(papel=papel):
+                response = self.client.post(
+                    '/api/sgie/v1/papeis-contextuais/',
+                    {'usuario': self.user_2.id, 'evento_id': evento.id, 'papel': papel},
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertFalse(
+                    PapelContextual.objects.filter(usuario=self.user_2, evento_id=evento.id, papel=papel).exists()
+                )
+                if papel == Papel.ORGANIZADOR:
+                    resposta_auto = self.client.post(
+                        '/api/sgie/v1/papeis-contextuais/',
+                        {'usuario': self.user_1.id, 'evento_id': evento.id, 'papel': papel},
+                    )
+                    self.assertEqual(resposta_auto.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertFalse(
+                        PapelContextual.objects.filter(usuario=self.user_1, evento_id=evento.id, papel=papel).exists()
+                    )
+
+    def test_organizador_pode_conceder_papel_organizador_a_perfil_homologado(self):
+        evento = self.criar_evento(self.user_1, 'Evento Sob Gestão')
+        PerfilOrganizador.objects.create(usuario=self.user_2, homologado=True)
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.post(
+            '/api/sgie/v1/papeis-contextuais/',
+            {'usuario': self.user_2.id, 'evento_id': evento.id, 'papel': Papel.ORGANIZADOR},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertTrue(PapelContextual.objects.filter(usuario=self.user_2, evento_id=evento.id, papel=Papel.ORGANIZADOR).exists())
+
+    def test_admin_pode_conceder_papeis_organizador_e_avaliador(self):
+        evento = self.criar_evento(self.user_1, 'Evento Administrado')
+        self.client.force_authenticate(user=self.admin_user)
+
+        for papel in (Papel.ORGANIZADOR, Papel.AVALIADOR):
+            with self.subTest(papel=papel):
+                response = self.client.post(
+                    '/api/sgie/v1/papeis-contextuais/',
+                    {'usuario': self.user_2.id, 'evento_id': evento.id, 'papel': papel},
+                )
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+
+    def test_organizador_nao_edita_papel_em_evento_alheio_e_representante_pode(self):
+        PerfilOrganizador.objects.create(usuario=self.user_1, homologado=True)
+        evento = self.criar_evento(self.user_2, 'Evento Alheio')
+        papel = PapelContextual.objects.create(usuario=self.user_2, evento_id=evento.id, papel=Papel.PARTICIPANTE)
+        self.client.force_authenticate(user=self.user_1)
+
+        resposta_negada = self.client.patch(
+            f'/api/sgie/v1/papeis-contextuais/{papel.id}/',
+            {'ativo': False},
+            format='json',
+        )
+        self.assertEqual(resposta_negada.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.user_2)
+        resposta_permitida = self.client.patch(
+            f'/api/sgie/v1/papeis-contextuais/{papel.id}/',
+            {'ativo': False},
+            format='json',
+        )
+        self.assertEqual(resposta_permitida.status_code, status.HTTP_200_OK)
+
+    def test_organizador_alheio_nao_pode_put_patch_ou_delete_papel(self):
+        PerfilOrganizador.objects.create(usuario=self.user_1, homologado=True)
+        evento = self.criar_evento(self.user_2, 'Evento Alheio')
+        papel = PapelContextual.objects.create(usuario=self.user_2, evento_id=evento.id, papel=Papel.PARTICIPANTE)
+        self.client.force_authenticate(user=self.user_1)
+        url = f'/api/sgie/v1/papeis-contextuais/{papel.id}/'
+
+        resposta_put = self.client.put(
+            url,
+            {'usuario': self.user_2.id, 'evento_id': evento.id, 'papel': Papel.PARTICIPANTE, 'ativo': False},
+            format='json',
+        )
+        resposta_patch = self.client.patch(url, {'ativo': False}, format='json')
+        resposta_delete = self.client.delete(url)
+
+        self.assertEqual(resposta_put.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resposta_patch.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resposta_delete.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(PapelContextual.objects.filter(pk=papel.pk).exists())
+
+    def test_representante_nao_move_papel_para_evento_que_nao_gerencia(self):
+        evento_a = self.criar_evento(self.user_1, 'Evento A')
+        evento_b = self.criar_evento(self.user_2, 'Evento B')
+        papel = PapelContextual.objects.create(usuario=self.user_2, evento_id=evento_a.id, papel=Papel.PARTICIPANTE)
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.patch(
+            f'/api/sgie/v1/papeis-contextuais/{papel.id}/',
+            {'evento_id': evento_b.id},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        papel.refresh_from_db()
+        self.assertEqual(papel.evento_id, evento_a.id)
+
+    def test_representante_nao_promove_papel_no_estado_final_sem_homologacao(self):
+        evento = self.criar_evento(self.user_1, 'Evento A')
+        papel = PapelContextual.objects.create(usuario=self.user_2, evento_id=evento.id, papel=Papel.PARTICIPANTE)
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.patch(
+            f'/api/sgie/v1/papeis-contextuais/{papel.id}/',
+            {'papel': Papel.ORGANIZADOR},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        papel.refresh_from_db()
+        self.assertEqual(papel.papel, Papel.PARTICIPANTE)
+
+    def test_perfil_pendente_nao_permite_autoconceder_papel_organizador(self):
+        PerfilOrganizador.objects.create(usuario=self.user_1, homologado=False)
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.post(
+            '/api/sgie/v1/papeis-contextuais/',
+            {'usuario': self.user_1.id, 'evento_id': 100, 'papel': Papel.ORGANIZADOR},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(PapelContextual.objects.filter(usuario=self.user_1, evento_id=100, papel=Papel.ORGANIZADOR).exists())
 
 
 class TestDRFPermissions(TestCase):
@@ -657,7 +853,15 @@ class TestDRFPermissions(TestCase):
         request_del = self.factory.delete('/')
         request_del.user = self.usuario
         view.action = 'destroy'
-        self.assertFalse(perm.has_permission(request_del, view))
+        self.assertTrue(perm.has_permission(request_del, view))
+        request_anon = self.factory.delete('/')
+        request_anon.user = type('AnonymousUser', (), {'is_authenticated': False})()
+        self.assertFalse(perm.has_permission(request_anon, view))
+
+        papel_alheio = type('PapelFake', (), {'evento_id': 999999})()
+        self.assertFalse(perm.has_object_permission(request_del, view, papel_alheio))
+        # DELETE passa pelo gate de autenticação/ação e a autorização efetiva
+        # depende do escopo do objeto; neste fake o usuário não gere o evento.
 
 
 class TestCorrecoesEValidacoesAvancadas(TestCase):
@@ -752,6 +956,24 @@ class TestCorrecoesEValidacoesAvancadas(TestCase):
         perfil_1.refresh_from_db()
         self.assertEqual(perfil_1.bio_do_organizador, 'Bio Atualizada Alice')
 
+    def test_lista_perfis_organizadores_nao_expoe_perfis_de_terceiros(self):
+        perfil_proprio = PerfilOrganizador.objects.create(usuario=self.user_1, bio_do_organizador='Bio própria')
+        PerfilOrganizador.objects.create(usuario=self.user_2, bio_do_organizador='Bio privada alheia')
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.get('/api/sgie/v1/organizadores/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['id'] for item in response.data], [str(perfil_proprio.id)])
+
+    def test_lista_usuarios_nao_expoe_dados_cadastrais_de_terceiros(self):
+        self.client.force_authenticate(user=self.user_1)
+
+        response = self.client.get('/api/sgie/v1/usuarios/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['id'] for item in response.data], [str(self.user_1.id)])
+
     def test_duplicidade_perfil_organizador_retorna_400(self):
         """Criação duplicada de perfil de organizador para o mesmo usuário retorna 400 sem erro 500."""
         PerfilOrganizador.objects.create(usuario=self.user_1)
@@ -788,6 +1010,10 @@ class TestCorrecoesEValidacoesAvancadas(TestCase):
         response = self.client.get('/api/sgie/v1/papeis-contextuais/?evento_id=invalido')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data, [])
+
+        response_usuario = self.client.get('/api/sgie/v1/papeis-contextuais/?usuario_id=nao-e-uuid')
+        self.assertEqual(response_usuario.status_code, status.HTTP_200_OK)
+        self.assertEqual(response_usuario.data, [])
 
     def test_usuario_inativo_nao_mantem_privilegios(self):
         """Usuário inativo perde status de organizador e permissões contextuais de evento."""

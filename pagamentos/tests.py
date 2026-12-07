@@ -416,6 +416,44 @@ class PagamentosServiceTests(TestCase):
         self.assertTrue(bool(pagamento.qr_code_pix))
         self.assertTrue(pagamento.transacao_id.startswith('SIM-'))
 
+    def test_nao_processa_pagamento_de_cobranca_em_estado_terminal(self):
+        for estado in (StatusCobranca.CANCELADA, StatusCobranca.EXPIRADA):
+            with self.subTest(estado=estado):
+                cobranca = ServicoCobranca.gerar_cobranca(
+                    inscricao=self.inscricao,
+                    lote=self.lote,
+                )
+                cobranca.status = estado
+                cobranca.save(update_fields=['status'])
+                quantidade_inicial = Pagamento.objects.count()
+
+                with self.assertRaises(ValidationError):
+                    self.servico_pagamento.processar_pagamento(
+                        cobranca=cobranca,
+                        metodo_pagamento=MetodoPagamento.PIX,
+                    )
+
+                self.assertEqual(Pagamento.objects.count(), quantidade_inicial)
+                cobranca.refresh_from_db()
+                self.assertEqual(cobranca.status, estado)
+
+    def test_nao_processa_pagamento_de_inscricao_cancelada_com_cobranca_pendente(self):
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+        self.inscricao.status = 'cancelada'
+        self.inscricao.save(update_fields=['status'])
+        quantidade_inicial = Pagamento.objects.count()
+
+        with self.assertRaises(ValidationError):
+            self.servico_pagamento.processar_pagamento(
+                cobranca=cobranca,
+                metodo_pagamento=MetodoPagamento.PIX,
+            )
+
+        self.assertEqual(Pagamento.objects.count(), quantidade_inicial)
+
     def test_nao_gera_cobranca_para_inscricao_em_lista_de_espera(self):
         self.inscricao.status = 'lista_espera'
         self.inscricao.save(update_fields=['status'])
@@ -525,6 +563,38 @@ class PagamentosServiceTests(TestCase):
         self.assertEqual(pagamento_atualizado.status, StatusPagamento.APROVADO)
         self.assertEqual(cobranca.status, StatusCobranca.PAGA)
         self.assertEqual(self.inscricao.status, 'confirmada')
+
+    def test_webhook_aprovado_nao_reabre_cobranca_terminal_ou_inscricao_cancelada(self):
+        for estado in (StatusCobranca.CANCELADA, StatusCobranca.EXPIRADA):
+            with self.subTest(estado=estado):
+                self.inscricao.status = 'pendente_pagamento'
+                self.inscricao.save(update_fields=['status'])
+                cobranca = ServicoCobranca.gerar_cobranca(
+                    inscricao=self.inscricao,
+                    lote=self.lote,
+                )
+                pagamento = self.servico_pagamento.processar_pagamento(
+                    cobranca=cobranca,
+                    metodo_pagamento=MetodoPagamento.PIX,
+                )
+                self.assertEqual(pagamento.status, StatusPagamento.PROCESSANDO)
+                cobranca.status = estado
+                cobranca.save(update_fields=['status'])
+                self.inscricao.status = 'cancelada'
+                self.inscricao.save(update_fields=['status'])
+
+                pagamento_atualizado = ServicoPagamento.processar_notificacao_webhook(
+                    transacao_id=pagamento.transacao_id,
+                    novo_status=StatusPagamento.APROVADO,
+                    detalhes={'webhook_recebido': True},
+                )
+
+                pagamento_atualizado.refresh_from_db()
+                cobranca.refresh_from_db()
+                self.inscricao.refresh_from_db()
+                self.assertEqual(pagamento_atualizado.status, StatusPagamento.APROVADO)
+                self.assertEqual(cobranca.status, estado)
+                self.assertEqual(self.inscricao.status, 'cancelada')
 
     def test_solicitar_reembolso_sucesso(self):
         cobranca = ServicoCobranca.gerar_cobranca(
@@ -1041,6 +1111,30 @@ class PagamentosAPITests(TestCase):  # noqa: PLR0904
         self.assertEqual(resp_lote.status_code, status.HTTP_201_CREATED)
         self.assertEqual(resp_lote.data['preco'], '40.00')
 
+    def test_pagamento_exige_aceite_explicito_dos_termos(self):
+        self.client.force_authenticate(user=self.participante)
+        cobranca = ServicoCobranca.gerar_cobranca(
+            inscricao=self.inscricao,
+            lote=self.lote,
+        )
+
+        for payload in (
+            {'metodo': MetodoPagamento.PIX},
+            {'metodo': MetodoPagamento.PIX, 'aceite_termos': False},
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    f'/api/sgie/v1/cobrancas/{cobranca.id}/pagar/',
+                    payload,
+                    format='json',
+                )
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertFalse(Pagamento.objects.filter(cobranca=cobranca).exists())
+
+        cobranca.refresh_from_db()
+        self.assertEqual(cobranca.status, StatusCobranca.PENDENTE)
+
     def test_fluxo_completo_cobranca_pagamento_e_reembolso_api(self):
         # 1. Participante emite cobrança.
         self.client.force_authenticate(user=self.participante)
@@ -1064,6 +1158,7 @@ class PagamentosAPITests(TestCase):  # noqa: PLR0904
             {
                 'metodo': MetodoPagamento.CARTAO_CREDITO,
                 'dados_cartao': {'numero_cartao': '4111111111111111'},
+                'aceite_termos': True,
             },
             format='json',
         )

@@ -1,9 +1,11 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -42,6 +44,8 @@ class InscricaoViewSet(viewsets.ModelViewSet):
         user = self.request.user
         if not user or not user.is_authenticated:
             return Inscricao.objects.none()
+        if self.action == 'comprovante':
+            return Inscricao.objects.all().select_related('evento', 'usuario')
         if self.action in {'retrieve', 'destroy', 'update', 'partial_update'}:
             return Inscricao.objects.all().select_related('evento', 'usuario')
         if user.is_staff or user.is_superuser:
@@ -134,6 +138,28 @@ class InscricaoViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='comprovante')
+    def comprovante(self, request, pk=None):
+        """Serve o anexo de inscrição apenas a quem pode consultá-lo."""
+        inscricao = self.get_object()
+        autorizado = (
+            request.user.is_staff
+            or request.user.is_superuser
+            or inscricao.usuario_id == request.user.id
+            or IsOrganizadorDoEvento().has_object_permission(request, self, inscricao.evento)
+        )
+        if not autorizado:
+            raise NotFound('Comprovante não encontrado.')
+        if not inscricao.comprovante:
+            raise NotFound('Comprovante não encontrado.')
+
+        nome_arquivo = inscricao.comprovante.name.rsplit('/', 1)[-1]
+        try:
+            arquivo = inscricao.comprovante.open('rb')
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise NotFound('Comprovante não encontrado.') from exc
+        return FileResponse(arquivo, as_attachment=True, filename=nome_arquivo)
 
 
 class ListaInscritosView(generics.ListAPIView):
