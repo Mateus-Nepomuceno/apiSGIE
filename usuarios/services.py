@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Union
 from django.conf import settings
 from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
@@ -93,7 +94,7 @@ class UsuarioService:
             )
         except Exception as exc:
             logger.exception('Falha no envio de e-mail de recuperação para %s: %s', usuario.email, exc)
-            raise ValidationError(
+            raise DRFValidationError(
                 _('Não foi possível enviar o e-mail de recuperação no momento. Tente novamente mais tarde.'),
                 code='erro_envio_email',
             ) from exc
