@@ -4,39 +4,25 @@ import logging
 from decimal import Decimal
 from io import BytesIO
 from typing import override
-from xml.sax.saxutils import escape
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.models import Count, Q, Sum
-from django.http import FileResponse, HttpResponse
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from openpyxl import Workbook
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.platypus import (
-    Paragraph,
-    SimpleDocTemplate,
-    Spacer,
-)
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.exceptions import ValidationError as DRFValidationError
-from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from eventos.models import Evento
 from pagamentos.models import (
     CategoriaPreco,
-    Certificado,
     Cobranca,
     Lote,
     Pagamento,
@@ -52,7 +38,6 @@ from pagamentos.permissions import (
 )
 from pagamentos.serializers import (
     CategoriaPrecoSerializer,
-    CertificadoSerializer,
     CobrancaSerializer,
     ConcederIsencaoInputSerializer,
     CriarCobrancaInputSerializer,
@@ -471,229 +456,6 @@ class ReembolsoViewSet(viewsets.ReadOnlyModelViewSet):
             ReembolsoSerializer(reembolso).data,
             status=status.HTTP_200_OK,
         )
-
-
-class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
-    """
-    Consulta e validação de certificados (UC11, UC5).
-    """
-
-    serializer_class = CertificadoSerializer
-    permission_classes = [IsDonoDoObjetoOuOrganizador]
-
-    @override
-    def get_queryset(self):
-        user = self.request.user
-        if not user or not user.is_authenticated:
-            return Certificado.objects.none()
-
-        if user.is_staff or user.is_superuser:
-            return Certificado.objects.select_related('inscricao__evento', 'inscricao__usuario').all()
-
-        org_eventos_ids = get_eventos_organizados_ids(user)
-        return Certificado.objects.filter((Q(inscricao__usuario=user) & Q(disponivel=True)) | Q(inscricao__evento__usuario_representante=user) | Q(inscricao__evento_id__in=org_eventos_ids)).distinct().select_related('inscricao__evento', 'inscricao__usuario')
-
-    @action(
-        detail=True,
-        methods=['post'],
-        url_path='gerar-pdf',
-    )
-    def gerar_pdf(self, request, pk=None):
-        """
-        Gera e armazena o PDF de um certificado disponível.
-        Apenas organizadores do evento e administradores podem emitir.
-        """
-        certificado = self.get_object()
-
-        evento = certificado.inscricao.evento
-
-        if not usuario_e_organizador_ou_admin(request.user, evento):
-            return Response(
-                {'detail': 'Você não tem permissão para emitir este certificado.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        if not certificado.disponivel:
-            return Response(
-                {'detail': 'Este certificado ainda não está disponível para emissão.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        participante = certificado.inscricao.usuario
-        data_emissao = timezone.localtime(certificado.emitido_em)
-
-        # Evita que caracteres especiais sejam interpretados como marcação HTML.
-
-        buffer = BytesIO()
-
-        documento = SimpleDocTemplate(
-            buffer,
-            pagesize=A4,
-            rightMargin=25 * mm,
-            leftMargin=25 * mm,
-            topMargin=25 * mm,
-            bottomMargin=25 * mm,
-        )
-
-        estilos = getSampleStyleSheet()
-
-        estilo_titulo = ParagraphStyle(
-            'TituloCertificado',
-            parent=estilos['Title'],
-            alignment=TA_CENTER,
-            fontSize=24,
-            leading=30,
-            textColor=colors.HexColor('#243B64'),
-            spaceAfter=25,
-        )
-
-        estilo_texto = ParagraphStyle(
-            'TextoCertificado',
-            parent=estilos['BodyText'],
-            alignment=TA_CENTER,
-            fontSize=13,
-            leading=22,
-        )
-
-        estilo_detalhe = ParagraphStyle(
-            'DetalheCertificado',
-            parent=estilos['BodyText'],
-            alignment=TA_CENTER,
-            fontSize=10,
-            leading=16,
-        )
-
-        nome_participante = escape(participante.nome_completo)
-        nome_evento = escape(evento.nome)
-        codigo = escape(str(certificado.codigo_autenticacao))
-
-        elementos = [
-            Spacer(1, 25 * mm),
-            Paragraph('CERTIFICADO', estilo_titulo),
-            Paragraph(
-                'Certificamos que',
-                estilo_texto,
-            ),
-            Spacer(1, 8 * mm),
-            Paragraph(
-                f'<b>{nome_participante}</b>',
-                estilo_titulo,
-            ),
-            Paragraph(
-                f'participou do evento <b>{nome_evento}</b>, '
-                f'com carga horária de '
-                f'<b>{certificado.carga_horaria} horas</b>.',
-                estilo_texto,
-            ),
-            Spacer(1, 18 * mm),
-            Paragraph(
-                f'Emitido em {data_emissao.strftime("%d/%m/%Y")}',
-                estilo_detalhe,
-            ),
-            Spacer(1, 12 * mm),
-            Paragraph(
-                f'Código de autenticação: {codigo}',
-                estilo_detalhe,
-            ),
-            Spacer(1, 5 * mm),
-            Paragraph(
-                'A autenticidade deste documento pode ser '
-                'confirmada pelo código de autenticação.',
-                estilo_detalhe,
-            ),
-        ]
-
-        documento.build(elementos)
-
-        buffer.seek(0)
-
-        nome_arquivo = (
-            f'certificado_{certificado.codigo_autenticacao}.pdf'
-        )
-
-        certificado.arquivo.save(
-            nome_arquivo,
-            ContentFile(buffer.getvalue()),
-            save=True,
-        )
-
-        return Response(
-            CertificadoSerializer(
-                certificado,
-                context={'request': request},
-            ).data,
-            status=status.HTTP_200_OK,
-        )
-
-    @action(
-        detail=True,
-        methods=['get'],
-        url_path='download',
-    )
-    def download(self, request, pk=None):
-        """
-        Disponibiliza o PDF do certificado ao participante,
-        organizador do evento ou administrador autorizado.
-        """
-        certificado = self.get_object()
-
-        if not certificado.disponivel:
-            return Response(
-                {'detail': 'Este certificado não está disponível.'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        if not certificado.arquivo:
-            return Response(
-                {'detail': 'O PDF deste certificado ainda não foi gerado.'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        try:
-            arquivo = certificado.arquivo.open('rb')
-        except (FileNotFoundError, OSError):
-            return Response(
-                {'detail': 'O arquivo do certificado não foi encontrado.'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        nome_arquivo = (
-            f'certificado_{certificado.codigo_autenticacao}.pdf'
-        )
-
-        response = FileResponse(
-            arquivo,
-            as_attachment=True,
-            filename=nome_arquivo,
-            content_type='application/pdf',
-        )
-
-        return response
-
-    @action(
-        detail=False,
-        methods=['get'],
-        url_path=r'validar/(?P<codigo>[^/.]+)',
-        permission_classes=[AllowAny],
-    )
-    def validar(self, request, codigo=None):
-        """
-        Validação pública de autenticidade de um certificado via código hash.
-        """
-        _ = self.request
-        certificado = get_object_or_404(
-            Certificado.objects.select_related('inscricao__evento', 'inscricao__usuario'),
-            codigo_autenticacao=codigo,
-            disponivel=True,
-        )
-        return Response({
-            'autentico': True,
-            'codigo': certificado.codigo_autenticacao,
-            'evento': certificado.inscricao.evento.nome,
-            'participante': certificado.inscricao.usuario.nome_completo,
-            'carga_horaria': certificado.carga_horaria,
-            'emitido_em': certificado.emitido_em,
-        })
 
 
 class WebhookPagamentoView(APIView):

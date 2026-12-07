@@ -1,4 +1,3 @@
-import uuid
 from decimal import Decimal
 
 from django.conf import settings
@@ -565,63 +564,9 @@ class Reembolso(ModeloUUID):
             raise ValidationError({'valor': _('O valor do reembolso não pode ser superior ao valor do pagamento original.')})
 
 
-class Certificado(ModeloUUID):
-    """
-    Representa o documento de participação.
-    O certificado só é disponibilizado quando a inscrição atende às condições de participação.
-    A presença é controlada pelo módulo de Inscrições/Participantes.
-    """
-
-    inscricao = models.OneToOneField(
-        'inscricao.Inscricao',
-        on_delete=models.CASCADE,
-        related_name='certificado',
-        verbose_name=_('Inscrição'),
-    )
-    codigo_autenticacao = models.CharField(
-        _('Código de Autenticação'),
-        max_length=100,
-        unique=True,
-        db_index=True,
-        default=uuid.uuid4,
-    )
-    arquivo = models.FileField(
-        _('Arquivo do Certificado (PDF)'),
-        upload_to='certificados/',
-        null=True,
-        blank=True,
-    )
-    disponivel = models.BooleanField(
-        _('Disponível para Emissão'),
-        default=False,
-        help_text=_('Habilitado quando cumpridas as condições de participação e confirmação de presença.'),
-    )
-    carga_horaria = models.PositiveIntegerField(
-        _('Carga Horária (horas)'),
-        default=0,
-    )
-    emitido_em = models.DateTimeField(
-        _('Emitido em'),
-        auto_now_add=True,
-    )
-    atualizado_em = models.DateTimeField(
-        _('Atualizado em'),
-        auto_now=True,
-    )
-
-    class Meta:
-        verbose_name = _('Certificado')
-        verbose_name_plural = _('Certificados')
-        ordering = ['-emitido_em']
-
-    def __str__(self):
-        return f'Certificado {self.codigo_autenticacao} - Inscrição #{self.inscricao_id}'
-
-
 class Comunicacao(ModeloUUID):
     """
     Gerencia envios ou notificações pós-evento para os participantes.
-    Certificado fornece destinatários para Comunicação.
     """
 
     destinatario = models.ForeignKey(
@@ -629,14 +574,6 @@ class Comunicacao(ModeloUUID):
         on_delete=models.CASCADE,
         related_name='comunicacoes_recebidas',
         verbose_name=_('Destinatário'),
-    )
-    certificado = models.ForeignKey(
-        Certificado,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='comunicacoes',
-        verbose_name=_('Certificado Relacionado'),
     )
     canal = models.CharField(
         _('Canal'),

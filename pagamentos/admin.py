@@ -2,7 +2,6 @@ from django.contrib import admin
 
 from .models import (
     CategoriaPreco,
-    Certificado,
     Cobranca,
     Comunicacao,
     IsencaoPagamento,
@@ -70,13 +69,6 @@ class ReembolsoAdmin(admin.ModelAdmin):
     list_display = ('id', 'pagamento', 'valor', 'status', 'solicitado_por', 'analisado_por', 'data_solicitacao', 'data_conclusao')
     list_filter = ('status', 'data_solicitacao')
     search_fields = ('id', 'pagamento__id', 'solicitado_por__email')
-
-
-@admin.register(Certificado)
-class CertificadoAdmin(admin.ModelAdmin):
-    list_display = ('codigo_autenticacao', 'inscricao', 'disponivel', 'carga_horaria', 'emitido_em')
-    list_filter = ('disponivel', 'emitido_em')
-    search_fields = ('codigo_autenticacao', 'inscricao__usuario__email', 'inscricao__evento__nome')
 
 
 @admin.register(Comunicacao)
