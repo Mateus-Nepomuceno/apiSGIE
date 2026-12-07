@@ -142,8 +142,14 @@ _mail_backend = os.environ.get(
 )
 
 EMAIL_BACKEND = _mail_backend
-
-DEFAULT_FROM_EMAIL = 'sgie@universidade.edu.br'
+EMAIL_HOST = os.environ.get('EMAIL_HOST', 'localhost')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in {'true', '1', 'yes'}
+EMAIL_USE_SSL = os.environ.get('EMAIL_USE_SSL', 'False').lower() in {'true', '1', 'yes'}
+EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', '10'))
+DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'sgie@universidade.edu.br')
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (

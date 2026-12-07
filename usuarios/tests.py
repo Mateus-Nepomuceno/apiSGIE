@@ -1,6 +1,8 @@
 from datetime import date, timedelta
 from io import BytesIO
+from unittest.mock import patch
 
+from django.core import mail
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError
@@ -264,6 +266,27 @@ class TestUsuariosServices(TestCase):
         sucesso = UsuarioService.gerar_codigo_recuperacao('inexistente@universidade.edu.br')
         self.assertTrue(sucesso)
         self.assertEqual(CodigoRecuperacao.objects.count(), 0)
+
+    def test_ct_srv_02b_falha_envio_email_propaga_erro(self):
+        """CT-SRV-02b: Falha no send_mail não é silenciada e propaga ValidationError."""
+        with patch('usuarios.services.send_mail', side_effect=OSError('SMTP connection refused')):
+            with self.assertRaises(ValidationError) as ctx:
+                UsuarioService.gerar_codigo_recuperacao(self.usuario.email)
+            self.assertEqual(ctx.exception.code, 'erro_envio_email')
+
+    def test_ct_srv_02c_reenvio_invalida_codigo_anterior(self):
+        """CT-SRV-02c: Reenvio de código invalida códigos anteriores não utilizados."""
+        UsuarioService.gerar_codigo_recuperacao(self.usuario.email)
+        primeiro = CodigoRecuperacao.objects.get(usuario=self.usuario, utilizado=False)
+
+        UsuarioService.gerar_codigo_recuperacao(self.usuario.email)
+        primeiro.refresh_from_db()
+        segundo = CodigoRecuperacao.objects.get(usuario=self.usuario, utilizado=False)
+
+        self.assertTrue(primeiro.utilizado)
+        self.assertNotEqual(primeiro.id, segundo.id)
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertIn(segundo.codigo, mail.outbox[1].body)
 
     def test_ct_srv_03_redefinicao_bem_sucedida_de_senha(self):
         """CT-SRV-03: Redefinição de senha com código válido atualiza credencial e consome código."""
