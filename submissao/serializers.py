@@ -33,7 +33,7 @@ class AreaSerializer(serializers.ModelSerializer):
     class Meta:
         model = Area
         fields = ['id', 'nome', 'descricao', 'criado_em', 'atualizado_em']
-        read_only_fields = ['id', 'avaliador', 'criado_em', 'atualizado_em']
+        read_only_fields = ['id', 'criado_em', 'atualizado_em']
 
 
 class SubmissaoVersaoSerializer(serializers.ModelSerializer):
