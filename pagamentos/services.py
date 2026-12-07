@@ -208,17 +208,15 @@ class ServicoNotificacao:
     """
 
     @staticmethod
-    def notificar_participante(  # noqa: PLR0913, PLR0917
+    def notificar_participante(
         destinatario,
         assunto: str,
         mensagem: str,
         canal: Canal = Canal.EMAIL,
-        certificado=None,
     ) -> Comunicacao:
         """Registra a comunicação no banco e dispara e-mail se o canal for EMAIL."""
         comunicacao = Comunicacao.objects.create(
             destinatario=destinatario,
-            certificado=certificado,
             canal=canal,
             assunto=assunto,
             mensagem=mensagem,

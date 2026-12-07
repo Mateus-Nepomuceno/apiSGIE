@@ -8,7 +8,6 @@ from unittest.mock import patch
 import openpyxl
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
@@ -17,9 +16,7 @@ from rest_framework.test import APIClient
 from eventos.models import CategoriaEvento, Evento, Modalidade, StatusEvento
 from inscricao.models import Inscricao
 from pagamentos.models import (
-    Canal,
     CategoriaPreco,
-    Certificado,
     Cobranca,
     Comunicacao,
     IsencaoPagamento,
@@ -277,25 +274,6 @@ class PagamentosModelTests(TestCase):
         )
         self.assertEqual(reembolso.pagamento, pagamento)
         self.assertEqual(reembolso.status, StatusReembolso.SOLICITADO)
-
-    def test_certificado_e_comunicacao(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=20,
-            disponivel=True,
-        )
-        self.assertTrue(bool(certificado.codigo_autenticacao))
-        self.assertTrue(certificado.disponivel)
-
-        comunicacao = Comunicacao.objects.create(
-            destinatario=self.participante,
-            certificado=certificado,
-            canal=Canal.EMAIL,
-            assunto='Seu certificado está disponível',
-            mensagem='Parabéns pela participação no evento!',
-        )
-        self.assertEqual(comunicacao.canal, Canal.EMAIL)
-        self.assertEqual(comunicacao.destinatario, self.participante)
 
 
 class PagamentosServiceTests(TestCase):
@@ -1339,19 +1317,6 @@ class PagamentosAPITests(TestCase):  # noqa: PLR0904
             status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    def test_validar_certificado_publico_endpoint(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-        self.client.force_authenticate(user=None)
-        resp = self.client.get(f'/api/sgie/v1/certificados/validar/{certificado.codigo_autenticacao}/')
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertTrue(resp.data['autentico'])
-        self.assertEqual(resp.data['codigo'], str(certificado.codigo_autenticacao))
-        self.assertEqual(resp.data['evento'], self.evento.nome)
-
     def test_relatorio_financeiro_evento_endpoint(self):
         # Gera cobrança e pagamento aprovado
         cobranca = ServicoCobranca.gerar_cobranca(
@@ -1791,167 +1756,6 @@ class PagamentosAPITests(TestCase):  # noqa: PLR0904
             self.inscricao.status,
             'confirmada',
         )
-
-    def test_organizador_pode_gerar_pdf_certificado(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-
-        self.client.force_authenticate(user=self.organizador)
-
-        response = self.client.post(
-            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
-            format='json',
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-
-        certificado.refresh_from_db()
-        self.assertTrue(bool(certificado.arquivo))
-
-        try:
-            with certificado.arquivo.open('rb') as arquivo:
-                self.assertTrue(arquivo.read().startswith(b'%PDF-'))
-        finally:
-            certificado.arquivo.delete(save=True)
-
-    def test_participante_nao_pode_gerar_proprio_certificado(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-
-        self.client.force_authenticate(user=self.participante)
-
-        response = self.client.post(
-            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
-            format='json',
-        )
-
-        self.assertEqual(
-            response.status_code,
-            status.HTTP_403_FORBIDDEN,
-        )
-
-        certificado.refresh_from_db()
-        self.assertFalse(bool(certificado.arquivo))
-
-    def test_nao_pode_gerar_pdf_de_certificado_indisponivel(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=False,
-        )
-
-        self.client.force_authenticate(user=self.organizador)
-
-        response = self.client.post(
-            f'/api/sgie/v1/certificados/{certificado.id}/gerar-pdf/',
-            format='json',
-        )
-
-        self.assertEqual(
-            response.status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-
-        certificado.refresh_from_db()
-        self.assertFalse(bool(certificado.arquivo))
-
-    def test_participante_pode_baixar_proprio_certificado(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-
-        certificado.arquivo.save(
-            'certificado_teste.pdf',
-            ContentFile(b'%PDF-1.4 certificado de teste'),
-            save=True,
-        )
-
-        self.client.force_authenticate(user=self.participante)
-
-        response = self.client.get(
-            f'/api/sgie/v1/certificados/{certificado.id}/download/'
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(
-            response['Content-Type'],
-            'application/pdf',
-        )
-        self.assertIn('.pdf', response['Content-Disposition'])
-
-        response.close()
-        certificado.arquivo.delete(save=True)
-
-    def test_outro_participante_nao_pode_baixar_certificado(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-
-        certificado.arquivo.save(
-            'certificado_teste.pdf',
-            ContentFile(b'%PDF-1.4 certificado de teste'),
-            save=True,
-        )
-
-        outro_participante = Usuario.objects.create_user(
-            email='outro.participante@evento.com',
-            cpf='22233344455',
-            nome_completo='Outro Participante',
-            data_nascimento=date(1995, 3, 10),
-            telefone='(71) 97777-1111',
-            password='SenhaSegura@123',
-        )
-
-        self.client.force_authenticate(user=outro_participante)
-
-        response = self.client.get(
-            f'/api/sgie/v1/certificados/{certificado.id}/download/'
-        )
-
-        self.assertEqual(
-            response.status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
-
-        certificado.arquivo.delete(save=True)
-
-    def test_organizador_pode_baixar_certificado(self):
-        certificado = Certificado.objects.create(
-            inscricao=self.inscricao,
-            carga_horaria=30,
-            disponivel=True,
-        )
-
-        certificado.arquivo.save(
-            'certificado_teste.pdf',
-            ContentFile(b'%PDF-1.4 certificado de teste'),
-            save=True,
-        )
-
-        self.client.force_authenticate(user=self.organizador)
-
-        response = self.client.get(
-            f'/api/sgie/v1/certificados/{certificado.id}/download/'
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(
-            response['Content-Type'],
-            'application/pdf',
-        )
-
-        response.close()
-        certificado.arquivo.delete(save=True)
 
     def test_relatorio_csv_exibe_valores_do_reembolso_parcial(self):
         pagamento = self._criar_pagamento_aprovado_para_relatorio()
