@@ -14,17 +14,6 @@ from django.db.models import Count, Q, Sum
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from openpyxl import Workbook
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.platypus import (
-    Paragraph,
-    SimpleDocTemplate,
-    Spacer,
-)
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -523,6 +512,16 @@ class CertificadoViewSet(viewsets.ReadOnlyModelViewSet):
         data_emissao = timezone.localtime(certificado.emitido_em)
 
         # Evita que caracteres especiais sejam interpretados como marcação HTML.
+        from reportlab.lib import colors  # noqa: PLC0415
+        from reportlab.lib.enums import TA_CENTER  # noqa: PLC0415
+        from reportlab.lib.pagesizes import A4  # noqa: PLC0415
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet  # noqa: PLC0415
+        from reportlab.lib.units import mm  # noqa: PLC0415
+        from reportlab.platypus import (  # noqa: PLC0415
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+        )
 
         buffer = BytesIO()
 
@@ -984,6 +983,8 @@ class RelatorioFinanceiroEventoView(APIView):
 
     @staticmethod
     def _exportar_xlsx(evento, linhas, cabecalhos, campos):
+        from openpyxl import Workbook  # noqa: PLC0415
+
         workbook = Workbook()
         worksheet = workbook.active
         worksheet.title = 'Relatório financeiro'
