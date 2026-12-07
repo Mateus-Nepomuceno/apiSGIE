@@ -103,7 +103,8 @@ class InscricaoViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
         )
 
-    def perform_destroy(self, instance):
+    @staticmethod
+    def perform_destroy(instance):
         instance.status = 'cancelada'
         instance.save()
         processar_fila_espera(instance.evento)
