@@ -3,6 +3,21 @@
 from django.db import migrations, models
 
 
+def deduplicar_cobrancas_pendentes(apps, schema_editor):
+    """Expira cobranças pendentes duplicadas por inscrição antes de criar a constraint única."""
+    Cobranca = apps.get_model('pagamentos', 'Cobranca')
+    inscricoes_vistas = set()
+    pendentes = Cobranca.objects.filter(status='PENDENTE').order_by('inscricao_id', '-criado_em', '-id')
+    ids_para_expirar = []
+    for cobranca in pendentes.only('id', 'inscricao_id'):
+        if cobranca.inscricao_id in inscricoes_vistas:
+            ids_para_expirar.append(cobranca.id)
+        else:
+            inscricoes_vistas.add(cobranca.inscricao_id)
+    if ids_para_expirar:
+        Cobranca.objects.filter(id__in=ids_para_expirar).update(status='EXPIRADA')
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -30,6 +45,7 @@ class Migration(migrations.Migration):
             name='status',
             field=models.CharField(choices=[('PENDENTE', 'Pendente'), ('PROCESSANDO', 'Processando'), ('APROVADO', 'Aprovado'), ('RECUSADO', 'Recusado'), ('CANCELADO', 'Cancelado'), ('REEMBOLSADO', 'Reembolsado'), ('PARCIALMENTE_REEMBOLSADO', 'Parcialmente Reembolsado')], default='PENDENTE', max_length=24, verbose_name='Status do Pagamento'),
         ),
+        migrations.RunPython(deduplicar_cobrancas_pendentes, migrations.RunPython.noop),
         migrations.AddConstraint(
             model_name='cobranca',
             constraint=models.UniqueConstraint(condition=models.Q(('status', 'PENDENTE')), fields=('inscricao',), name='uniq_cobranca_pendente_por_inscricao'),
