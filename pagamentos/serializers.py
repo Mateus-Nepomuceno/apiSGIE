@@ -182,7 +182,8 @@ class ProcessarPagamentoInputSerializer(serializers.Serializer):
     dados_cartao = serializers.DictField(required=False, default=dict)
     retorno_url = serializers.URLField(required=False, allow_blank=True, default='')
 
-    def validate_aceite_termos(self, value):
+    @staticmethod
+    def validate_aceite_termos(value):
         if not value:
             raise serializers.ValidationError('É necessário aceitar os termos para continuar.')
         return value
