@@ -92,7 +92,11 @@ class UsuarioService:
                 fail_silently=False,
             )
         except Exception as exc:
-            logger.warning('Falha no envio de e-mail de recuperação para %s: %s', usuario.email, exc)
+            logger.exception('Falha no envio de e-mail de recuperação para %s: %s', usuario.email, exc)
+            raise ValidationError(
+                _('Não foi possível enviar o e-mail de recuperação no momento. Tente novamente mais tarde.'),
+                code='erro_envio_email',
+            ) from exc
 
         return True
 
