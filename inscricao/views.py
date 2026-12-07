@@ -3,6 +3,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -13,6 +14,7 @@ from pagamentos.services import ServicoCobranca
 from .models import Inscricao
 from .permissions import IsDonoDaInscricao, IsOrganizadorDoEvento
 from .serializers import InscricaoSerializer, MinhaInscricaoSerializer, ParticipanteSerializer
+from .services import processar_fila_espera
 
 
 class InscricaoViewSet(viewsets.ModelViewSet):
@@ -101,6 +103,13 @@ class InscricaoViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
         )
 
+    def perform_destroy(self, instance):
+        instance.status = 'cancelada'
+        instance.save()
+        processar_fila_espera(instance.evento)
+
+    @action(detail=False, methods=['get'], url_path='minhas')
+    def minhas(self, request):
         """
         Lista as inscrições do participante autenticado (página
         "Minhas inscrições e ingresso" do módulo de Inscrições).
