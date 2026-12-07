@@ -965,6 +965,36 @@ class TestAtribuicaoEAvaliacaoAPI(SubmissaoBaseTestCase):
         item = next(item for item in atualizada.data if str(item['id']) == str(self.submissao.id))
         self.assertEqual(item['atribuicao_avaliacao']['avaliador_nome'], self.outro_usuario.nome_completo)
 
+    def test_curadoria_nao_aprova_submissao_sem_arquivo(self):
+        self.client.force_authenticate(user=self.organizador)
+
+        resposta = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/aprovar/',
+            {'observacoes': 'Aprovada em curadoria.'},
+            format='json',
+        )
+
+        self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST, resposta.data)
+        self.submissao.refresh_from_db()
+        self.assertNotEqual(self.submissao.status, StatusSubmissao.APROVADA)
+
+    def test_curadoria_aprova_submissao_com_arquivo_valido(self):
+        self.submissao.versoes.create(
+            numero_versao=1,
+            caminho_arquivo=gerar_arquivo_pdf_teste(),
+        )
+        self.client.force_authenticate(user=self.organizador)
+
+        resposta = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/aprovar/',
+            {'observacoes': 'Aprovada em curadoria.'},
+            format='json',
+        )
+
+        self.assertEqual(resposta.status_code, status.HTTP_200_OK, resposta.data)
+        self.submissao.refresh_from_db()
+        self.assertEqual(self.submissao.status, StatusSubmissao.APROVADA)
+
     def test_avaliador_acessa_atribuicao_e_emite_parecer(self):
         atribuicao = AtribuicaoAvaliacao.objects.create(
             submissao=self.submissao,
