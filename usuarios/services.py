@@ -174,7 +174,7 @@ class UsuarioService:
     def obter_dados_cadastrais(usuario_id: Union[int, str, Any]) -> Optional[Dict[str, Any]]:
         """
         Contrato público de fornecimento de dados para outros módulos (RN06).
-        Consumido por Gestão de Eventos, Inscrições, Certificados e Financeiro.
+        Consumido por Gestão de Eventos, Inscrições e Financeiro.
         """
         try:
             usuario = Usuario.objects.filter(pk=usuario_id, is_active=True).first()

@@ -213,7 +213,7 @@ class SubmissaoAutor(ModeloUUID):
         default=TipoParticipacaoAutor.COAUTOR,
     )
 
-    ordem_autoria = models.PositiveIntegerField(_('Ordem de Autoria'), null=True, blank=True, help_text=_('Ordem de aparição nos certificados e documentos.'))
+    ordem_autoria = models.PositiveIntegerField(_('Ordem de Autoria'), null=True, blank=True, help_text=_('Ordem de aparição nos documentos.'))
 
     lattes_url = models.URLField(
         _('Currículo Lattes'),

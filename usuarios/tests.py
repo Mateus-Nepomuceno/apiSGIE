@@ -11,6 +11,7 @@ from django.test import RequestFactory, TestCase
 from django.utils import timezone
 from PIL import Image
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -270,9 +271,9 @@ class TestUsuariosServices(TestCase):
     def test_ct_srv_02b_falha_envio_email_propaga_erro(self):
         """CT-SRV-02b: Falha no send_mail não é silenciada e propaga ValidationError."""
         with patch('usuarios.services.send_mail', side_effect=OSError('SMTP connection refused')):
-            with self.assertRaises(ValidationError) as ctx:
+            with self.assertRaises(DRFValidationError) as ctx:
                 UsuarioService.gerar_codigo_recuperacao(self.usuario.email)
-            self.assertEqual(ctx.exception.code, 'erro_envio_email')
+            self.assertEqual(ctx.exception.get_codes(), ['erro_envio_email'])
 
     def test_ct_srv_02c_reenvio_invalida_codigo_anterior(self):
         """CT-SRV-02c: Reenvio de código invalida códigos anteriores não utilizados."""
@@ -520,6 +521,17 @@ class TestUsuariosAPI(TestCase):
             {'identificador': self.user_1.email, 'password': nova_senha},
         )
         self.assertEqual(response_login.status_code, status.HTTP_200_OK)
+
+    def test_endpoint_recuperacao_retorna_400_quando_email_falha(self):
+        with patch('usuarios.services.send_mail', side_effect=OSError('SMTP connection refused')):
+            resposta = self.client.post(
+                '/api/sgie/v1/auth/recuperar-senha/',
+                {'email': self.user_1.email},
+                format='json',
+            )
+
+        self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST, resposta.data)
+        self.assertEqual(resposta.data[0].code, 'erro_envio_email')
 
     def test_endpoint_usuario_me_patch(self):
         """Atualização de dados cadastrais através de /usuarios/me/."""
