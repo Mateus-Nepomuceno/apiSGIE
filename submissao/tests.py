@@ -1001,6 +1001,10 @@ class TestAtribuicaoEAvaliacaoAPI(SubmissaoBaseTestCase):
             avaliador=self.avaliador,
             status=StatusAtribuicao.PENDENTE,
         )
+        self.submissao.versoes.create(
+            numero_versao=1,
+            caminho_arquivo=gerar_arquivo_pdf_teste(),
+        )
         self.client.force_authenticate(user=self.outro_usuario)
 
         lista = self.client.get('/api/sgie/v1/submissoes/?minhas_atribuicoes=true')
@@ -1028,6 +1032,30 @@ class TestAtribuicaoEAvaliacaoAPI(SubmissaoBaseTestCase):
         self.assertEqual(Avaliacao.objects.filter(submissao=self.submissao).count(), 1)
         atribuicao.refresh_from_db()
         self.assertEqual(atribuicao.status, StatusAtribuicao.CONCLUIDA)
+
+    def test_avaliador_nao_emite_parecer_sem_arquivo(self):
+        self.submissao.status = StatusSubmissao.RASCUNHO
+        self.submissao.save(update_fields=['status'])
+        self.client.force_authenticate(user=self.organizador)
+        sorteio = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/sortear_avaliador/',
+        )
+        self.assertEqual(sorteio.status_code, status.HTTP_200_OK, sorteio.data)
+        atribuicao = AtribuicaoAvaliacao.objects.get(submissao=self.submissao)
+        self.client.force_authenticate(user=self.outro_usuario)
+
+        parecer = self.client.post('/api/sgie/v1/avaliacoes/', {
+            'submissao': str(self.submissao.id),
+            'status_parecer': 'Aprovado',
+            'observacoes': 'Tentativa sem arquivo disponível.',
+        }, format='json')
+
+        self.assertEqual(parecer.status_code, status.HTTP_400_BAD_REQUEST, parecer.data)
+        self.assertFalse(Avaliacao.objects.filter(submissao=self.submissao).exists())
+        atribuicao.refresh_from_db()
+        self.assertEqual(atribuicao.status, StatusAtribuicao.PENDENTE)
+        self.submissao.refresh_from_db()
+        self.assertEqual(self.submissao.status, StatusSubmissao.RASCUNHO)
 
     def test_usuario_sem_atribuicao_nao_pode_emitir_parecer(self):
         self.client.force_authenticate(user=self.coautor)
