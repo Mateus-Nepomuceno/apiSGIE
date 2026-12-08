@@ -32,6 +32,7 @@ from .models import (
 )
 
 from .permissions import (
+    IsAvaliadorDonoOrReadOnly,
     IsAvaliadorOrReadOnly,
     IsOrganiadorEventoOrReadOnly,
     IsSubmissaoAutorOrReadOnly,
@@ -58,6 +59,16 @@ from .serializers import (
 
 
 from .services import SubmissaoService
+
+
+def _pode_gerir_submissao(usuario, submissao):
+    return bool(
+        usuario.is_staff
+        or usuario.is_superuser
+        or submissao.autor_principal_id == usuario.id
+        or submissao.evento.usuario_representante_id == usuario.id
+        or usuario.has_role(submissao.evento_id, Papel.ORGANIZADOR)
+    )
 
 
 class AreaViewSet(viewsets.ModelViewSet):
@@ -111,7 +122,7 @@ class SubmissaoViewSet(viewsets.ModelViewSet):
         if not (user and user.is_authenticated):
             return queryset.none()
 
-        if self.action == 'retrieve' and not (user.is_staff or user.is_superuser):
+        if not (user.is_staff or user.is_superuser):
             eventos_organizados = user.papeis_contextuais.filter(
                 papel=Papel.ORGANIZADOR,
                 ativo=True,
@@ -324,7 +335,28 @@ class SubmissaoAutorViewSet(viewsets.ModelViewSet):
         if user.is_staff or user.is_superuser:
             return queryset
 
-        return queryset.filter(Q(submissao__autor_principal=user) | Q(submissao__evento__usuario_representante=user)).distinct()
+        eventos_organizados = user.papeis_contextuais.filter(
+            papel=Papel.ORGANIZADOR,
+            ativo=True,
+        ).values_list('evento_id', flat=True)
+        return queryset.filter(
+            Q(submissao__autor_principal=user)
+            | Q(submissao__evento__usuario_representante=user)
+            | Q(submissao__evento_id__in=eventos_organizados)
+        ).distinct()
+
+    def perform_create(self, serializer):
+        submissao = serializer.validated_data.get('submissao')
+        if submissao is None or not _pode_gerir_submissao(self.request.user, submissao):
+            raise DRFPermissionDenied('Apenas o autor principal ou a organização do evento pode gerenciar os autores.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        submissao_atual = serializer.instance.submissao
+        submissao_final = serializer.validated_data.get('submissao', submissao_atual)
+        if not _pode_gerir_submissao(self.request.user, submissao_final):
+            raise DRFPermissionDenied('Apenas o autor principal ou a organização do evento pode gerenciar os autores.')
+        serializer.save()
 
 
 class SubmissaoVersaoViewSet(viewsets.ReadOnlyModelViewSet):
@@ -417,7 +449,7 @@ class ApresentacaoViewSet(viewsets.ModelViewSet):
 class AvaliadorViewSet(viewsets.ModelViewSet):
     serializer_class = AvaliadorSerializer
     parser_classes = [JSONParser, FormParser]
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAvaliadorDonoOrReadOnly]
 
     def get_queryset(self):
         user = self.request.user

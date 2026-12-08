@@ -3,7 +3,6 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     CategoriaPrecoViewSet,
-    CertificadoViewSet,
     CobrancaViewSet,
     LoteViewSet,
     PagamentoViewSet,
@@ -18,7 +17,6 @@ router.register(r'lotes', LoteViewSet, basename='sgie_lotes')
 router.register(r'cobrancas', CobrancaViewSet, basename='sgie_cobrancas')
 router.register(r'pagamentos', PagamentoViewSet, basename='sgie_pagamentos')
 router.register(r'reembolsos', ReembolsoViewSet, basename='sgie_reembolsos')
-router.register(r'certificados', CertificadoViewSet, basename='sgie_certificados')
 
 urlpatterns = [
     path('pagamentos/webhook/', WebhookPagamentoView.as_view(), name='pagamento_webhook'),

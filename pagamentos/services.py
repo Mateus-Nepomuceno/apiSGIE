@@ -208,17 +208,15 @@ class ServicoNotificacao:
     """
 
     @staticmethod
-    def notificar_participante(  # noqa: PLR0913, PLR0917
+    def notificar_participante(
         destinatario,
         assunto: str,
         mensagem: str,
         canal: Canal = Canal.EMAIL,
-        certificado=None,
     ) -> Comunicacao:
         """Registra a comunicação no banco e dispara e-mail se o canal for EMAIL."""
         comunicacao = Comunicacao.objects.create(
             destinatario=destinatario,
-            certificado=certificado,
             canal=canal,
             assunto=assunto,
             mensagem=mensagem,
@@ -427,13 +425,16 @@ class ServicoPagamento:
            - Se APROVADO: confirma a inscrição, abate lote e notifica o participante.
            - Se RECUSADO: notifica falha e mantém a inscrição pendente.
         """
-        if cobranca.status == StatusCobranca.PAGA:
-            raise ValidationError(_('Esta cobrança já foi quitada.'))
+        if cobranca.status != StatusCobranca.PENDENTE:
+            raise ValidationError(_('Somente cobranças pendentes podem ser pagas.'))
 
         if cobranca.inscricao.status == 'lista_espera':
             raise ValidationError(
                 _('Não é possível processar o pagamento enquanto a inscrição estiver na lista de espera.')
             )
+
+        if cobranca.inscricao.status == 'cancelada':
+            raise ValidationError(_('Não é possível processar o pagamento de uma inscrição cancelada.'))
 
         if cobranca.esta_vencida:
             cobranca.status = StatusCobranca.EXPIRADA
@@ -527,6 +528,14 @@ class ServicoPagamento:
         inscricao = cobranca.inscricao
 
         if novo_status == StatusPagamento.APROVADO:
+            if cobranca.status != StatusCobranca.PENDENTE or inscricao.status == 'cancelada':
+                logger.warning(
+                    'Pagamento %s aprovado após encerramento da cobrança ou cancelamento da inscrição; '
+                    'mantendo os estados de cobrança e inscrição.',
+                    pagamento.pk,
+                )
+                return pagamento
+
             cobranca.status = StatusCobranca.PAGA
             cobranca.save(update_fields=['status'])
 

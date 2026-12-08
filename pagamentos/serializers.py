@@ -6,7 +6,6 @@ from rest_framework import serializers
 from inscricao.models import Inscricao
 from pagamentos.models import (
     CategoriaPreco,
-    Certificado,
     Cobranca,
     IsencaoPagamento,
     Lote,
@@ -178,8 +177,15 @@ class ConcederIsencaoInputSerializer(serializers.Serializer):
 
 class ProcessarPagamentoInputSerializer(serializers.Serializer):
     metodo = serializers.ChoiceField(choices=MetodoPagamento.choices)
+    aceite_termos = serializers.BooleanField(required=True, write_only=True)
     dados_cartao = serializers.DictField(required=False, default=dict)
     retorno_url = serializers.URLField(required=False, allow_blank=True, default='')
+
+    @staticmethod
+    def validate_aceite_termos(value):
+        if not value:
+            raise serializers.ValidationError('É necessário aceitar os termos para continuar.')
+        return value
 
 
 class PagamentoSerializer(serializers.ModelSerializer):
@@ -256,23 +262,3 @@ class WebhookPagamentoSerializer(serializers.Serializer):
     transacao_id = serializers.CharField(max_length=255)
     status = serializers.ChoiceField(choices=StatusPagamento.choices)
     detalhes = serializers.DictField(required=False, default=dict)
-
-
-class CertificadoSerializer(serializers.ModelSerializer):
-    evento_nome = serializers.ReadOnlyField(source='inscricao.evento.nome')
-    participante_nome = serializers.ReadOnlyField(source='inscricao.usuario.nome_completo')
-
-    class Meta:
-        model = Certificado
-        fields = [
-            'id',
-            'codigo_autenticacao',
-            'inscricao',
-            'evento_nome',
-            'participante_nome',
-            'arquivo',
-            'disponivel',
-            'carga_horaria',
-            'emitido_em',
-        ]
-        read_only_fields = ['id', 'codigo_autenticacao', 'emitido_em']

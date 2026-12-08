@@ -45,9 +45,6 @@ class EventoService:
         if not (usuario and usuario.is_authenticated):
             raise PermissionDenied(_('Usuário deve estar autenticado para criar eventos.'))
 
-        if not (usuario.is_organizador() or usuario.is_staff or usuario.is_superuser):
-            raise PermissionDenied(_('Usuário não possui homologação de organizador para criar eventos.'))
-
         payload = dados_evento.copy()
         payload.pop('usuario_representante', None)
 

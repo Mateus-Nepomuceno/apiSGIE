@@ -262,6 +262,11 @@ class SubmissaoService:
         if not cls.usuario_pode_avaliar_submissao(avaliador, submissao):
             raise PermissionDenied(_('Você não tem permissão para avaliar esta submissão.'))
 
+        versao_atual = submissao.versoes.order_by('-numero_versao').first()
+        if versao_atual is None:
+            raise ValidationError(_('Não é possível avaliar uma submissão sem arquivo anexado.'))
+        validar_arquivo_submissao(versao_atual.caminho_arquivo)
+
         avaliacao = Avaliacao(
             submissao=submissao,
             avaliador=avaliador,
@@ -291,6 +296,11 @@ class SubmissaoService:
     def aprovar_submissao(cls, submissao: Submissao, usuario: Usuario, observacoes: str = '') -> Submissao:
         if not cls.usuario_pode_avaliar_submissao(usuario, submissao):
             raise PermissionDenied(_('Você não tem permissão para aprovar esta submissão.'))
+
+        versao_atual = submissao.versoes.order_by('-numero_versao').first()
+        if versao_atual is None:
+            raise ValidationError(_('Não é possível aprovar uma submissão sem arquivo anexado.'))
+        validar_arquivo_submissao(versao_atual.caminho_arquivo)
 
         submissao.status = StatusSubmissao.APROVADA
         submissao.save()
