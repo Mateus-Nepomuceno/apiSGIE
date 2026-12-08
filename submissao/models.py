@@ -3,6 +3,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import Max
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -212,7 +213,7 @@ class SubmissaoAutor(ModeloUUID):
         default=TipoParticipacaoAutor.COAUTOR,
     )
 
-    ordem_autoria = models.PositiveIntegerField(_('Ordem de Autoria'), null=True, blank=True, help_text=_('Ordem de aparição nos certificados e documentos.'))
+    ordem_autoria = models.PositiveIntegerField(_('Ordem de Autoria'), null=True, blank=True, help_text=_('Ordem de aparição nos documentos.'))
 
     lattes_url = models.URLField(
         _('Currículo Lattes'),
@@ -442,13 +443,17 @@ class Apresentacao(ModeloUUID):
         if self.submissao.status != StatusSubmissao.APROVADA:
             raise ValidationError(_('Apenas submissões aprovadas podem ter apresentações agendadas.'))
 
-        sobreposicoes = Apresentacao.objects.filter(
+        apresentacoes_anteriores = Apresentacao.objects.filter(
             local=self.local,
-            inicio__lte=self.inicio,
-            apresentacoes__gt=self.inicio - models.F('duracao_minutos'),
+            inicio__lt=self.fim,
         ).exclude(pk=self.pk)
+        maior_duracao = apresentacoes_anteriores.aggregate(max_duracao=Max('duracao_minutos'))['max_duracao'] or 0
+        limite_inicio = self.inicio - timedelta(minutes=maior_duracao)
+        candidatas_a_sobreposicao = apresentacoes_anteriores.filter(
+            inicio__gt=limite_inicio,
+        ).only('inicio', 'duracao_minutos')
 
-        if sobreposicoes.exists():
+        if any(apresentacao.fim > self.inicio for apresentacao in candidatas_a_sobreposicao):
             raise ValidationError(_('Conflito de horário: outro trabalho já está agendado neste local neste horário.'))
 
     @property

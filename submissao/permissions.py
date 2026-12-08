@@ -33,13 +33,28 @@ class IsSubmissaoAutorOrReadOnly(BasePermission):
 
     @override
     def has_object_permission(self, request, view, obj: Submissao):
+        submissao = getattr(obj, 'submissao', obj)
         if request.method in SAFE_METHODS:
-            return bool(obj.autor_principal_id == request.user.id or obj.evento.usuario_representante_id == request.user.id or request.user.is_staff or request.user.is_superuser or request.user.has_role(obj.evento.id, Papel.ORGANIZADOR))
+            atribuicao = getattr(submissao, 'atribuicao_avaliacao', None)
+            return bool(
+                submissao.autor_principal_id == request.user.id
+                or submissao.evento.usuario_representante_id == request.user.id
+                or request.user.is_staff
+                or request.user.is_superuser
+                or request.user.has_role(submissao.evento_id, Papel.ORGANIZADOR)
+                or (atribuicao and atribuicao.avaliador.usuario_id == request.user.id)
+            )
 
         if not (request.user and request.user.is_authenticated):
             return False
 
-        return bool(request.user.is_staff or request.user.is_superuser or obj.autor_principal_id == request.user.id or obj.evento.usuario_representante_id == request.user.id or request.user.has_role(obj.evento.id, Papel.ORGANIZADOR))
+        return bool(
+            request.user.is_staff
+            or request.user.is_superuser
+            or submissao.autor_principal_id == request.user.id
+            or submissao.evento.usuario_representante_id == request.user.id
+            or request.user.has_role(submissao.evento_id, Papel.ORGANIZADOR)
+        )
 
 
 class IsAvaliadorOrReadOnly(BasePermission):

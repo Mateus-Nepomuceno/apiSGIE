@@ -2,9 +2,11 @@ from typing import Any, Dict
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils.translation import gettext_lazy as _
+from django.db import transaction
 from rest_framework import serializers
 
 from inscricao.models import Inscricao
+from inscricao.services import processar_fila_espera
 
 from .models import (
     CategoriaEvento,
@@ -210,7 +212,9 @@ class EventoCreateUpdateSerializer(serializers.ModelSerializer):
             'organizadores',
             'regra_submissao',
         ]
-        read_only_fields = ['id']
+        # Status transitions must go through the lifecycle actions (publish,
+        # cancel, finalize), which enforce their own business rules.
+        read_only_fields = ['id', 'status']
 
     def to_internal_value(self, data):
         if isinstance(data, dict) and 'nome' in data and data['nome']:
@@ -274,8 +278,13 @@ class EventoCreateUpdateSerializer(serializers.ModelSerializer):
         validated_data.pop('organizadores', None)
         validated_data.pop('regra_submissao', None)
 
+        capacidade_anterior = instance.capacidade
         try:
-            return EventoService.alterar_evento(instance, validated_data, usuario)
+            with transaction.atomic():
+                evento = EventoService.alterar_evento(instance, validated_data, usuario)
+                if evento.capacidade > capacidade_anterior:
+                    processar_fila_espera(evento)
+                return evento
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
 

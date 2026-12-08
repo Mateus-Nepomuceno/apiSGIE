@@ -1,16 +1,38 @@
 from rest_framework import serializers
+from rest_framework.reverse import reverse
 
 from .models import Inscricao
 
 
-class InscricaoSerializer(serializers.ModelSerializer):
+class ComprovanteInscricaoURLMixin:
+    """Converte o anexo em endpoint autenticado em vez de uma URL pública de mídia."""
+
+    def to_representation(self, instance):
+        representation = super().to_representation(instance)
+        if instance.comprovante:
+            representation['comprovante'] = reverse(
+                'sgie_inscricoes-comprovante',
+                kwargs={'pk': instance.pk},
+                request=self.context.get('request'),
+            )
+        return representation
+
+
+class InscricaoSerializer(ComprovanteInscricaoURLMixin, serializers.ModelSerializer):
     class Meta:
         model = Inscricao
         fields = ['id', 'evento', 'comprovante', 'dados_adicionais', 'status']
         read_only_fields = ['status', 'id']
 
+    def validate(self, attrs):
+        evento = attrs.get('evento', getattr(self.instance, 'evento', None))
+        comprovante = attrs.get('comprovante', getattr(self.instance, 'comprovante', None))
+        if evento and evento.necessita_comprovante and not comprovante:
+            raise serializers.ValidationError({'comprovante': 'Este evento exige o envio de comprovante.'})
+        return attrs
 
-class MinhaInscricaoSerializer(serializers.ModelSerializer):
+
+class MinhaInscricaoSerializer(ComprovanteInscricaoURLMixin, serializers.ModelSerializer):
     """
     Serializer usado pela página "Minhas inscrições e ingresso".
     Reúne os dados da inscrição do participante autenticado com as
@@ -87,7 +109,7 @@ class MinhaInscricaoSerializer(serializers.ModelSerializer):
         return True
 
 
-class ParticipanteSerializer(serializers.ModelSerializer):
+class ParticipanteSerializer(ComprovanteInscricaoURLMixin, serializers.ModelSerializer):
     """
     Serializer usado pela página "Consulta de participantes" (visão do
     organizador, em ListaInscritosView). Reúne os dados do participante

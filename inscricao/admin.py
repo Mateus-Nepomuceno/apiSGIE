@@ -7,7 +7,7 @@ from .models import Inscricao
 class InscricaoAdmin(admin.ModelAdmin):
     list_display = ('id', 'usuario', 'evento', 'status', 'data_inscricao')
     list_filter = ('status', 'evento', 'data_inscricao')
-    search_fields = ('usuario__email', 'usuario__first_name', 'evento__titulo')
+    search_fields = ('usuario__email', 'usuario__nome_completo', 'evento__nome')
     readonly_fields = ('data_inscricao',)
     list_select_related = ('usuario', 'evento')
 

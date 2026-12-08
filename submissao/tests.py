@@ -8,11 +8,17 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from eventos.models import CategoriaEvento, Evento, RegraSubmissao, StatusEvento
-from usuarios.models import Usuario
+from usuarios.models import Papel, PapelContextual, Usuario
 
 from .models import (
     Area,
+    Avaliacao,
+    Avaliador,
+    AvaliadorEvento,
+    Apresentacao,
+    AtribuicaoAvaliacao,
     Local,
+    StatusAtribuicao,
     StatusSubmissao,
     Submissao,
     SubmissaoAutor,
@@ -208,6 +214,110 @@ class TestSubmissaoModels(SubmissaoBaseTestCase):
             capacidade=200,
         )
         self.assertEqual(str(local), 'Auditório A')
+
+    def test_apresentacao_valida_sem_sobreposicao_passa_validacao(self):
+        local = Local.objects.create(evento=self.evento_aceita, nome='Sala Apresentações', capacidade=100)
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Trabalho Aprovado para Apresentação',
+            abstract='Abstract aprovado.',
+            palavras_chave='Apresentação, teste',
+            status=StatusSubmissao.APROVADA,
+        )
+        apresentacao = Apresentacao(
+            submissao=submissao,
+            local=local,
+            inicio=timezone.now() + timedelta(days=2),
+            duracao_minutos=20,
+        )
+
+        apresentacao.full_clean()
+
+    def test_apresentacao_rejeita_sobreposicao_no_mesmo_local(self):
+        local = Local.objects.create(evento=self.evento_aceita, nome='Sala Apresentações', capacidade=100)
+        submissao_1 = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Trabalho Aprovado Um',
+            abstract='Abstract aprovado um.',
+            palavras_chave='Apresentação, teste',
+            status=StatusSubmissao.APROVADA,
+        )
+        submissao_2 = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.coautor,
+            titulo='Trabalho Aprovado Dois',
+            abstract='Abstract aprovado dois.',
+            palavras_chave='Apresentação, teste',
+            status=StatusSubmissao.APROVADA,
+        )
+        inicio = timezone.now() + timedelta(days=2)
+        Apresentacao.objects.create(submissao=submissao_1, local=local, inicio=inicio, duracao_minutos=30)
+        apresentacao_conflitante = Apresentacao(
+            submissao=submissao_2,
+            local=local,
+            inicio=inicio + timedelta(minutes=20),
+            duracao_minutos=20,
+        )
+
+        with self.assertRaises(ValidationError):
+            apresentacao_conflitante.full_clean()
+
+    def test_apresentacoes_adjacentes_nao_conflitam(self):
+        local = Local.objects.create(evento=self.evento_aceita, nome='Sala Adjacent', capacidade=100)
+        submissao_1 = Submissao.objects.create(
+            evento=self.evento_aceita, area=self.area_ti, autor_principal=self.autor,
+            titulo='Apresentação primeiro horário', abstract='Abstract.', palavras_chave='adjacente',
+            status=StatusSubmissao.APROVADA,
+        )
+        submissao_2 = Submissao.objects.create(
+            evento=self.evento_aceita, area=self.area_ti, autor_principal=self.coautor,
+            titulo='Apresentação horário seguinte', abstract='Abstract.', palavras_chave='adjacente',
+            status=StatusSubmissao.APROVADA,
+        )
+        inicio = timezone.now() + timedelta(days=2)
+        Apresentacao.objects.create(submissao=submissao_1, local=local, inicio=inicio, duracao_minutos=30)
+        apresentacao_adjacente = Apresentacao(
+            submissao=submissao_2,
+            local=local,
+            inicio=inicio + timedelta(minutes=30),
+            duracao_minutos=30,
+        )
+
+        apresentacao_adjacente.full_clean()
+
+    def test_apresentacao_longa_anterior_que_sobrepoe_deve_ser_detectada(self):
+        local = Local.objects.create(evento=self.evento_aceita, nome='Sala Longa', capacidade=100)
+        submissao_existente = Submissao.objects.create(
+            evento=self.evento_aceita, area=self.area_ti, autor_principal=self.autor,
+            titulo='Apresentação longa anterior', abstract='Abstract.', palavras_chave='sobreposição',
+            status=StatusSubmissao.APROVADA,
+        )
+        submissao_nova = Submissao.objects.create(
+            evento=self.evento_aceita, area=self.area_ti, autor_principal=self.coautor,
+            titulo='Apresentação dentro do intervalo', abstract='Abstract.', palavras_chave='sobreposição',
+            status=StatusSubmissao.APROVADA,
+        )
+        inicio_novo = timezone.now() + timedelta(days=10)
+        Apresentacao.objects.create(
+            submissao=submissao_existente,
+            local=local,
+            inicio=inicio_novo - timedelta(days=8),
+            duracao_minutos=8 * 24 * 60 + 60,
+        )
+        apresentacao_nova = Apresentacao(
+            submissao=submissao_nova,
+            local=local,
+            inicio=inicio_novo,
+            duracao_minutos=30,
+        )
+
+        with self.assertRaises(ValidationError):
+            apresentacao_nova.full_clean()
 
 
 class TestSubmissaoService(SubmissaoBaseTestCase):
@@ -426,6 +536,116 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
         super().setUp()
         self.client = APIClient()
 
+    def test_terceiro_nao_pode_adicionar_coautor_a_submissao_alheia(self):
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Submissão privada para teste de autoria',
+            abstract='Abstract de teste.',
+            palavras_chave='autoria, segurança',
+            status=StatusSubmissao.RASCUNHO,
+        )
+        self.client.force_authenticate(user=self.outro_usuario)
+
+        response = self.client.post(
+            '/api/sgie/v1/autores-submissao/',
+            {'submissao': str(submissao.id), 'usuario': str(self.outro_usuario.id)},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(SubmissaoAutor.objects.filter(submissao=submissao, usuario=self.outro_usuario).exists())
+
+    def test_autor_principal_pode_adicionar_coautor_a_propria_submissao(self):
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Submissão do titular para teste de autoria',
+            abstract='Abstract de teste.',
+            palavras_chave='autoria, teste',
+            status=StatusSubmissao.RASCUNHO,
+        )
+        self.client.force_authenticate(user=self.autor)
+
+        response = self.client.post(
+            '/api/sgie/v1/autores-submissao/',
+            {'submissao': str(submissao.id), 'usuario': str(self.coautor.id)},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertTrue(SubmissaoAutor.objects.filter(submissao=submissao, usuario=self.coautor).exists())
+
+    def test_autor_principal_pode_editar_e_remover_coautoria_propria(self):
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Submissão titular para atualizar autoria',
+            abstract='Abstract de teste.',
+            palavras_chave='autoria, teste',
+            status=StatusSubmissao.RASCUNHO,
+        )
+        vinculo = SubmissaoAutor.objects.create(submissao=submissao, usuario=self.coautor)
+        self.client.force_authenticate(user=self.autor)
+        url = f'/api/sgie/v1/autores-submissao/{vinculo.id}/'
+
+        resposta_patch = self.client.patch(url, {'ordem_autoria': 2}, format='json')
+        self.assertEqual(resposta_patch.status_code, status.HTTP_200_OK, resposta_patch.data)
+        resposta_delete = self.client.delete(url)
+        self.assertEqual(resposta_delete.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(SubmissaoAutor.objects.filter(pk=vinculo.pk).exists())
+
+    def test_organizador_contextual_pode_editar_coautoria_do_evento(self):
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Submissão para organizador contextual',
+            abstract='Abstract de teste.',
+            palavras_chave='autoria, teste',
+            status=StatusSubmissao.RASCUNHO,
+        )
+        vinculo = SubmissaoAutor.objects.create(submissao=submissao, usuario=self.coautor)
+        PapelContextual.objects.create(
+            usuario=self.organizador,
+            evento_id=self.evento_aceita.id,
+            papel=Papel.ORGANIZADOR,
+            ativo=True,
+        )
+        self.client.force_authenticate(user=self.organizador)
+
+        response = self.client.patch(
+            f'/api/sgie/v1/autores-submissao/{vinculo.id}/',
+            {'ordem_autoria': 3},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+
+    def test_terceiro_nao_pode_editar_ou_remover_coautoria_alheia(self):
+        submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Submissão privada para testar vínculo',
+            abstract='Abstract de teste.',
+            palavras_chave='autoria, segurança',
+            status=StatusSubmissao.RASCUNHO,
+        )
+        vinculo = SubmissaoAutor.objects.create(submissao=submissao, usuario=self.coautor)
+        self.client.force_authenticate(user=self.outro_usuario)
+        url = f'/api/sgie/v1/autores-submissao/{vinculo.id}/'
+
+        resposta_patch = self.client.patch(url, {'ordem_autoria': 9}, format='json')
+        resposta_delete = self.client.delete(url)
+
+        self.assertEqual(resposta_patch.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(resposta_delete.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertTrue(SubmissaoAutor.objects.filter(pk=vinculo.pk).exists())
+
     def test_api_criar_submissao_rascunho(self):
         """POST /api/sgie/v1/submissoes/ cria rascunho com sucesso."""
         self.client.force_authenticate(user=self.autor)
@@ -564,8 +784,8 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
         self.assertIn(self.area_ti.nome, nomes)
         self.assertIn(self.area_saude.nome, nomes)
 
-    def test_api_listar_submissoes_proprias(self):
-        """GET /api/sgie/v1/submissoes/ lista apenas submissões que o usuário tem acesso."""
+    def test_api_listar_submissoes_so_mostra_registros_autorizados(self):
+        """A lista geral não expõe rascunhos de outros autores."""
         # Submissão do autor
         submissao_autor = Submissao.objects.create(
             evento=self.evento_aceita,
@@ -593,6 +813,12 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
         titulos = [item['titulo'] for item in response.data]
         self.assertIn(submissao_autor.titulo, titulos)
         self.assertNotIn('Artigo De Outro Pesquisador', titulos)
+
+        response_proprias = self.client.get('/api/sgie/v1/submissoes/?minhas_submissoes=true')
+        self.assertEqual(response_proprias.status_code, status.HTTP_200_OK)
+        titulos_proprios = [item['titulo'] for item in response_proprias.data]
+        self.assertIn(submissao_autor.titulo, titulos_proprios)
+        self.assertNotIn('Artigo De Outro Pesquisador', titulos_proprios)
 
     def test_api_filtrar_submissoes_por_evento(self):
         """GET /api/sgie/v1/submissoes/?evento={id} filtra por evento corretamente."""
@@ -635,7 +861,7 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
             status=StatusSubmissao.RASCUNHO,
         )
 
-        self.client.force_authenticate(user=self.autor)
+        self.client.force_authenticate(user=self.organizador)
 
         # Filtrar por evento 1
         resp_evento1 = self.client.get(f'/api/sgie/v1/submissoes/?evento={self.evento_aceita.id}')
@@ -650,6 +876,12 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
         titulos_ev2 = [s['titulo'] for s in resp_evento2.data]
         self.assertIn(sub2.titulo, titulos_ev2)
         self.assertNotIn(sub1.titulo, titulos_ev2)
+
+        self.client.force_authenticate(user=self.autor)
+        resposta_sem_permissao = self.client.get(
+            f'/api/sgie/v1/submissoes/?evento={self.evento_aceita.id}',
+        )
+        self.assertEqual(resposta_sem_permissao.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_api_submissao_com_coautores_via_post(self):
         """POST /api/sgie/v1/submissoes/ criando autor principal e coautor com dados acadêmicos."""
@@ -688,3 +920,161 @@ class TestSubmissaoAPI(SubmissaoBaseTestCase):
         self.assertEqual(coautor_rec.tipo_participacao, TipoParticipacaoAutor.COAUTOR)
         self.assertEqual(coautor_rec.afiliacao_institucional, 'USP')
         self.assertEqual(coautor_rec.maiór_titulacao, 'Mestre')
+
+
+class TestAtribuicaoEAvaliacaoAPI(SubmissaoBaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.avaliador = Avaliador.objects.create(usuario=self.outro_usuario)
+        self.avaliador.areas.add(self.area_ti)
+        AvaliadorEvento.objects.create(evento=self.evento_aceita, avaliador=self.avaliador)
+        self.submissao = Submissao.objects.create(
+            evento=self.evento_aceita,
+            area=self.area_ti,
+            autor_principal=self.autor,
+            titulo='Trabalho para avaliação',
+            abstract='Abstract para avaliação.',
+            palavras_chave='teste, avaliacao',
+            status=StatusSubmissao.SUBMETIDA,
+        )
+        SubmissaoAutor.objects.create(
+            submissao=self.submissao,
+            usuario=self.autor,
+            tipo_participacao=TipoParticipacaoAutor.PRINCIPAL,
+        )
+
+    def test_organizador_contextual_pode_sortear_e_ver_atribuicao(self):
+        PapelContextual.objects.create(
+            usuario=self.coautor,
+            evento_id=self.evento_aceita.id,
+            papel=Papel.ORGANIZADOR,
+            ativo=True,
+        )
+        self.client.force_authenticate(user=self.coautor)
+
+        lista = self.client.get(f'/api/sgie/v1/submissoes/?evento_id={self.evento_aceita.id}')
+        self.assertEqual(lista.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.submissao.id), [str(item['id']) for item in lista.data])
+
+        sorteio = self.client.post(f'/api/sgie/v1/submissoes/{self.submissao.id}/sortear_avaliador/')
+        self.assertEqual(sorteio.status_code, status.HTTP_200_OK, sorteio.data)
+        self.assertEqual(str(sorteio.data['avaliador']), str(self.avaliador.id))
+
+        atualizada = self.client.get(f'/api/sgie/v1/submissoes/?evento_id={self.evento_aceita.id}')
+        item = next(item for item in atualizada.data if str(item['id']) == str(self.submissao.id))
+        self.assertEqual(item['atribuicao_avaliacao']['avaliador_nome'], self.outro_usuario.nome_completo)
+
+    def test_curadoria_nao_aprova_submissao_sem_arquivo(self):
+        self.client.force_authenticate(user=self.organizador)
+
+        resposta = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/aprovar/',
+            {'observacoes': 'Aprovada em curadoria.'},
+            format='json',
+        )
+
+        self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST, resposta.data)
+        self.submissao.refresh_from_db()
+        self.assertNotEqual(self.submissao.status, StatusSubmissao.APROVADA)
+
+    def test_curadoria_aprova_submissao_com_arquivo_valido(self):
+        self.submissao.versoes.create(
+            numero_versao=1,
+            caminho_arquivo=gerar_arquivo_pdf_teste(),
+        )
+        self.client.force_authenticate(user=self.organizador)
+
+        resposta = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/aprovar/',
+            {'observacoes': 'Aprovada em curadoria.'},
+            format='json',
+        )
+
+        self.assertEqual(resposta.status_code, status.HTTP_200_OK, resposta.data)
+        self.submissao.refresh_from_db()
+        self.assertEqual(self.submissao.status, StatusSubmissao.APROVADA)
+
+    def test_avaliador_acessa_atribuicao_e_emite_parecer(self):
+        atribuicao = AtribuicaoAvaliacao.objects.create(
+            submissao=self.submissao,
+            avaliador=self.avaliador,
+            status=StatusAtribuicao.PENDENTE,
+        )
+        self.submissao.versoes.create(
+            numero_versao=1,
+            caminho_arquivo=gerar_arquivo_pdf_teste(),
+        )
+        self.client.force_authenticate(user=self.outro_usuario)
+
+        lista = self.client.get('/api/sgie/v1/submissoes/?minhas_atribuicoes=true')
+        self.assertEqual(lista.status_code, status.HTTP_200_OK)
+        self.assertEqual([str(item['id']) for item in lista.data], [str(self.submissao.id)])
+        lista_comum = self.client.get('/api/sgie/v1/submissoes/')
+        self.assertEqual(lista_comum.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.submissao.id), [str(item['id']) for item in lista_comum.data])
+        combinadas = self.client.get(
+            '/api/sgie/v1/submissoes/?minhas_atribuicoes=true&minhas_submissoes=true',
+        )
+        self.assertEqual(combinadas.status_code, status.HTTP_200_OK)
+        self.assertEqual(combinadas.data, [])
+        detalhe = self.client.get(f'/api/sgie/v1/submissoes/{self.submissao.id}/')
+        self.assertEqual(detalhe.status_code, status.HTTP_200_OK)
+
+        parecer = self.client.post('/api/sgie/v1/avaliacoes/', {
+            'submissao': str(self.submissao.id),
+            'status_parecer': 'Aprovado',
+            'observacoes': 'Trabalho consistente e bem fundamentado.',
+            'pontuacao': '92.50',
+        }, format='json')
+        self.assertEqual(parecer.status_code, status.HTTP_201_CREATED, parecer.data)
+        self.assertEqual(str(parecer.data['avaliador']), str(self.outro_usuario.id))
+        self.assertEqual(Avaliacao.objects.filter(submissao=self.submissao).count(), 1)
+        atribuicao.refresh_from_db()
+        self.assertEqual(atribuicao.status, StatusAtribuicao.CONCLUIDA)
+
+    def test_avaliador_nao_emite_parecer_sem_arquivo(self):
+        self.submissao.status = StatusSubmissao.RASCUNHO
+        self.submissao.save(update_fields=['status'])
+        self.client.force_authenticate(user=self.organizador)
+        sorteio = self.client.post(
+            f'/api/sgie/v1/submissoes/{self.submissao.id}/sortear_avaliador/',
+        )
+        self.assertEqual(sorteio.status_code, status.HTTP_200_OK, sorteio.data)
+        atribuicao = AtribuicaoAvaliacao.objects.get(submissao=self.submissao)
+        self.client.force_authenticate(user=self.outro_usuario)
+
+        parecer = self.client.post('/api/sgie/v1/avaliacoes/', {
+            'submissao': str(self.submissao.id),
+            'status_parecer': 'Aprovado',
+            'observacoes': 'Tentativa sem arquivo disponível.',
+        }, format='json')
+
+        self.assertEqual(parecer.status_code, status.HTTP_400_BAD_REQUEST, parecer.data)
+        self.assertFalse(Avaliacao.objects.filter(submissao=self.submissao).exists())
+        atribuicao.refresh_from_db()
+        self.assertEqual(atribuicao.status, StatusAtribuicao.PENDENTE)
+        self.submissao.refresh_from_db()
+        self.assertEqual(self.submissao.status, StatusSubmissao.RASCUNHO)
+
+    def test_usuario_sem_atribuicao_nao_pode_emitir_parecer(self):
+        self.client.force_authenticate(user=self.coautor)
+        parecer = self.client.post('/api/sgie/v1/avaliacoes/', {
+            'submissao': str(self.submissao.id),
+            'status_parecer': 'Aprovado',
+            'observacoes': 'Tentativa sem atribuição.',
+        }, format='json')
+        self.assertEqual(parecer.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(Avaliacao.objects.filter(submissao=self.submissao).exists())
+
+    def test_usuario_nao_pode_editar_perfil_de_avaliador_alheio(self):
+        self.client.force_authenticate(user=self.autor)
+        resposta = self.client.patch(
+            f'/api/sgie/v1/avaliadores/{self.avaliador.id}/',
+            {'ativo': False},
+            format='json',
+        )
+
+        self.assertEqual(resposta.status_code, status.HTTP_403_FORBIDDEN)
+        self.avaliador.refresh_from_db()
+        self.assertTrue(self.avaliador.ativo)

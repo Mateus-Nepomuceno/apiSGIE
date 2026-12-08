@@ -1,4 +1,3 @@
-import uuid
 from decimal import Decimal
 
 from django.conf import settings
@@ -30,6 +29,10 @@ class StatusPagamento(models.TextChoices):
     RECUSADO = 'RECUSADO', _('Recusado')
     CANCELADO = 'CANCELADO', _('Cancelado')
     REEMBOLSADO = 'REEMBOLSADO', _('Reembolsado')
+    PARCIALMENTE_REEMBOLSADO = (
+        'PARCIALMENTE_REEMBOLSADO',
+        _('Parcialmente Reembolsado'),
+    )
 
 
 class StatusReembolso(models.TextChoices):
@@ -222,7 +225,7 @@ class Cobranca(ModeloUUID):
     )
     status = models.CharField(
         _('Status da Cobrança'),
-        max_length=20,
+        max_length=30,
         choices=StatusCobranca.choices,
         default=StatusCobranca.PENDENTE,
     )
@@ -242,6 +245,13 @@ class Cobranca(ModeloUUID):
         verbose_name = _('Cobrança')
         verbose_name_plural = _('Cobranças')
         ordering = ['-criado_em']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['inscricao'],
+                condition=models.Q(status='PENDENTE'),
+                name='uniq_cobranca_pendente_por_inscricao',
+            ),
+        ]
 
     def __str__(self):
         return f'Cobrança #{self.id} - Inscrição #{self.inscricao_id} ({self.status})'
@@ -349,9 +359,20 @@ class Pagamento(ModeloUUID):
     """
 
     TRANSICOES_VALIDAS = {
-        StatusPagamento.PENDENTE: {StatusPagamento.PROCESSANDO, StatusPagamento.CANCELADO},
-        StatusPagamento.PROCESSANDO: {StatusPagamento.APROVADO, StatusPagamento.RECUSADO},
-        StatusPagamento.APROVADO: {StatusPagamento.CANCELADO, StatusPagamento.REEMBOLSADO},
+        StatusPagamento.PENDENTE: {
+            StatusPagamento.PROCESSANDO,
+            StatusPagamento.CANCELADO,
+        },
+        StatusPagamento.PROCESSANDO: {
+            StatusPagamento.APROVADO,
+            StatusPagamento.RECUSADO,
+        },
+        StatusPagamento.APROVADO: {
+            StatusPagamento.CANCELADO,
+            StatusPagamento.REEMBOLSADO,
+            StatusPagamento.PARCIALMENTE_REEMBOLSADO,
+        },
+        StatusPagamento.PARCIALMENTE_REEMBOLSADO: set(),
         StatusPagamento.RECUSADO: set(),
         StatusPagamento.CANCELADO: set(),
         StatusPagamento.REEMBOLSADO: set(),
@@ -376,7 +397,7 @@ class Pagamento(ModeloUUID):
     )
     status = models.CharField(
         _('Status do Pagamento'),
-        max_length=20,
+        max_length=24,
         choices=StatusPagamento.choices,
         default=StatusPagamento.PENDENTE,
     )
@@ -481,6 +502,14 @@ class Reembolso(ModeloUUID):
     motivo = models.TextField(
         _('Motivo do Reembolso'),
     )
+
+    motivo_analise = models.TextField(
+        _('Motivo da Análise'),
+        blank=True,
+        default='',
+        help_text=_('Justificativa administrativa para aprovação ou recusa do reembolso.'),
+    )
+
     status = models.CharField(
         _('Status do Reembolso'),
         max_length=20,
@@ -535,63 +564,9 @@ class Reembolso(ModeloUUID):
             raise ValidationError({'valor': _('O valor do reembolso não pode ser superior ao valor do pagamento original.')})
 
 
-class Certificado(ModeloUUID):
-    """
-    Representa o documento de participação.
-    O certificado só é disponibilizado quando a inscrição atende às condições de participação.
-    A presença é controlada pelo módulo de Inscrições/Participantes.
-    """
-
-    inscricao = models.OneToOneField(
-        'inscricao.Inscricao',
-        on_delete=models.CASCADE,
-        related_name='certificado',
-        verbose_name=_('Inscrição'),
-    )
-    codigo_autenticacao = models.CharField(
-        _('Código de Autenticação'),
-        max_length=100,
-        unique=True,
-        db_index=True,
-        default=uuid.uuid4,
-    )
-    arquivo = models.FileField(
-        _('Arquivo do Certificado (PDF)'),
-        upload_to='certificados/',
-        null=True,
-        blank=True,
-    )
-    disponivel = models.BooleanField(
-        _('Disponível para Emissão'),
-        default=False,
-        help_text=_('Habilitado quando cumpridas as condições de participação e confirmação de presença.'),
-    )
-    carga_horaria = models.PositiveIntegerField(
-        _('Carga Horária (horas)'),
-        default=0,
-    )
-    emitido_em = models.DateTimeField(
-        _('Emitido em'),
-        auto_now_add=True,
-    )
-    atualizado_em = models.DateTimeField(
-        _('Atualizado em'),
-        auto_now=True,
-    )
-
-    class Meta:
-        verbose_name = _('Certificado')
-        verbose_name_plural = _('Certificados')
-        ordering = ['-emitido_em']
-
-    def __str__(self):
-        return f'Certificado {self.codigo_autenticacao} - Inscrição #{self.inscricao_id}'
-
-
 class Comunicacao(ModeloUUID):
     """
     Gerencia envios ou notificações pós-evento para os participantes.
-    Certificado fornece destinatários para Comunicação.
     """
 
     destinatario = models.ForeignKey(
@@ -599,14 +574,6 @@ class Comunicacao(ModeloUUID):
         on_delete=models.CASCADE,
         related_name='comunicacoes_recebidas',
         verbose_name=_('Destinatário'),
-    )
-    certificado = models.ForeignKey(
-        Certificado,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='comunicacoes',
-        verbose_name=_('Certificado Relacionado'),
     )
     canal = models.CharField(
         _('Canal'),

@@ -3,13 +3,18 @@ from typing import override
 from django.db.models import Q
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import (
+    NotFound,
+    PermissionDenied as DRFPermissionDenied,
+    ValidationError,
+)
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from eventos.models import Evento
 from usuarios.models import Papel
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
 
 
 from .models import (
@@ -23,9 +28,11 @@ from .models import (
     Submissao,
     SubmissaoAutor,
     SubmissaoVersao,
+    StatusAtribuicao,
 )
 
 from .permissions import (
+    IsAvaliadorDonoOrReadOnly,
     IsAvaliadorOrReadOnly,
     IsOrganiadorEventoOrReadOnly,
     IsSubmissaoAutorOrReadOnly,
@@ -52,6 +59,16 @@ from .serializers import (
 
 
 from .services import SubmissaoService
+
+
+def _pode_gerir_submissao(usuario, submissao):
+    return bool(
+        usuario.is_staff
+        or usuario.is_superuser
+        or submissao.autor_principal_id == usuario.id
+        or submissao.evento.usuario_representante_id == usuario.id
+        or usuario.has_role(submissao.evento_id, Papel.ORGANIZADOR)
+    )
 
 
 class AreaViewSet(viewsets.ModelViewSet):
@@ -100,17 +117,53 @@ class SubmissaoViewSet(viewsets.ModelViewSet):
                 'apresentacoes',
             )
             .select_related('atribuicao_avaliacao__avaliador__usuario')
-        )  # NOVO
+        )
 
         if not (user and user.is_authenticated):
             return queryset.none()
 
         if not (user.is_staff or user.is_superuser):
-            queryset = queryset.filter(Q(autor_principal=user) | Q(evento__usuario_representante=user)).distinct()
+            eventos_organizados = user.papeis_contextuais.filter(
+                papel=Papel.ORGANIZADOR,
+                ativo=True,
+            ).values_list('evento_id', flat=True)
+            queryset = queryset.filter(
+                Q(autor_principal=user)
+                | Q(evento__usuario_representante=user)
+                | Q(evento_id__in=eventos_organizados)
+                | Q(atribuicao_avaliacao__avaliador__usuario=user)
+            ).distinct()
+
+        if self.request.query_params.get('minhas_submissoes') == 'true':
+            queryset = queryset.filter(autor_principal=user)
+
+        if self.request.query_params.get('minhas_atribuicoes') == 'true':
+            queryset = queryset.filter(atribuicao_avaliacao__avaliador__usuario=user)
 
         evento = self.request.query_params.get('evento') or self.request.query_params.get('evento_id')
         if evento:
-            queryset = queryset.filter(evento_id=evento)
+            try:
+                evento_id = int(evento)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({'evento': 'Informe um identificador de evento válido.'}) from exc
+
+            evento_obj = Evento.objects.filter(pk=evento_id).only(
+                'id',
+                'usuario_representante_id',
+            ).first()
+            if evento_obj is None:
+                raise NotFound('Evento não encontrado.')
+
+            eh_organizador = (
+                user.is_staff
+                or user.is_superuser
+                or evento_obj.usuario_representante_id == user.id
+                or user.has_role(evento_obj.id, Papel.ORGANIZADOR)
+            )
+            if not eh_organizador:
+                raise DRFPermissionDenied('Apenas organizadores do evento podem consultar suas submissões.')
+
+            queryset = queryset.filter(evento_id=evento_obj.id)
 
         return queryset
 
@@ -282,7 +335,28 @@ class SubmissaoAutorViewSet(viewsets.ModelViewSet):
         if user.is_staff or user.is_superuser:
             return queryset
 
-        return queryset.filter(Q(submissao__autor_principal=user) | Q(submissao__evento__usuario_representante=user)).distinct()
+        eventos_organizados = user.papeis_contextuais.filter(
+            papel=Papel.ORGANIZADOR,
+            ativo=True,
+        ).values_list('evento_id', flat=True)
+        return queryset.filter(
+            Q(submissao__autor_principal=user)
+            | Q(submissao__evento__usuario_representante=user)
+            | Q(submissao__evento_id__in=eventos_organizados)
+        ).distinct()
+
+    def perform_create(self, serializer):
+        submissao = serializer.validated_data.get('submissao')
+        if submissao is None or not _pode_gerir_submissao(self.request.user, submissao):
+            raise DRFPermissionDenied('Apenas o autor principal ou a organização do evento pode gerenciar os autores.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        submissao_atual = serializer.instance.submissao
+        submissao_final = serializer.validated_data.get('submissao', submissao_atual)
+        if not _pode_gerir_submissao(self.request.user, submissao_final):
+            raise DRFPermissionDenied('Apenas o autor principal ou a organização do evento pode gerenciar os autores.')
+        serializer.save()
 
 
 class SubmissaoVersaoViewSet(viewsets.ReadOnlyModelViewSet):
@@ -319,6 +393,30 @@ class AvaliacaoViewSet(viewsets.ModelViewSet):
 
         return queryset.filter(Q(submissao__evento__usuario_representante=user) | Q(avaliador=user)).distinct()
 
+    def perform_create(self, serializer):
+        submissao = serializer.validated_data['submissao']
+        atribuicao = getattr(submissao, 'atribuicao_avaliacao', None)
+        if not atribuicao or atribuicao.avaliador.usuario_id != self.request.user.id:
+            raise DRFPermissionDenied('Somente o avaliador atribuído pode avaliar esta submissão.')
+        if atribuicao.status != StatusAtribuicao.PENDENTE:
+            raise ValidationError({'detail': 'Esta atribuição já foi concluída ou cancelada.'})
+        if Avaliacao.objects.filter(submissao=submissao, avaliador=self.request.user).exists():
+            raise ValidationError({'detail': 'Você já enviou um parecer para esta submissão.'})
+
+        try:
+            serializer.instance = SubmissaoService.criar_avaliacao(
+                submissao=submissao,
+                avaliador=self.request.user,
+                status_parecer=serializer.validated_data['status_parecer'],
+                observacoes=serializer.validated_data['observacoes'],
+                pontuacao=serializer.validated_data.get('pontuacao'),
+            )
+        except PermissionDenied as exc:
+            raise DRFPermissionDenied(str(exc)) from exc
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            raise ValidationError(detail) from exc
+
 
 class LocalViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOrganiadorEventoOrReadOnly]
@@ -351,7 +449,7 @@ class ApresentacaoViewSet(viewsets.ModelViewSet):
 class AvaliadorViewSet(viewsets.ModelViewSet):
     serializer_class = AvaliadorSerializer
     parser_classes = [JSONParser, FormParser]
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAvaliadorDonoOrReadOnly]
 
     def get_queryset(self):
         user = self.request.user

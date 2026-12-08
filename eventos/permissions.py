@@ -9,13 +9,11 @@ from .models import Evento, StatusEvento, VisibilidadeEvento
 
 
 class CanCreateEventoPermission(BasePermission):
-    message = _('Apenas organizadores homologados ou administradores podem cadastrar novos eventos.')
+    message = _('É necessário estar autenticado para cadastrar eventos.')
 
     @override
     def has_permission(self, request, view):
-        if not (request.user and request.user.is_authenticated):
-            return False
-        return bool(request.user.is_organizador() or request.user.is_staff or request.user.is_superuser)
+        return bool(request.user and request.user.is_authenticated)
 
 
 class IsEventoOrganizadorOrReadOnly(BasePermission):
@@ -27,7 +25,7 @@ class IsEventoOrganizadorOrReadOnly(BasePermission):
             return True
 
         if view.action == 'create':
-            return bool(request.user and request.user.is_authenticated and (request.user.is_organizador() or request.user.is_staff or request.user.is_superuser))
+            return bool(request.user and request.user.is_authenticated)
 
         return bool(request.user and request.user.is_authenticated)
 

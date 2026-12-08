@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -30,6 +30,32 @@ from .serializers import (
     RegraSubmissaoSerializer,
 )
 from .services import EventoService
+
+
+def _filtrar_subrecursos_visiveis(queryset, user):
+    """Hide team emails and submission settings for private/draft events."""
+    if user and user.is_authenticated and (user.is_staff or user.is_superuser):
+        return queryset
+
+    if user and user.is_authenticated:
+        eventos_gerenciados = Evento.objects.filter(
+            Q(usuario_representante=user)
+            | Q(id__in=user.papeis_contextuais.filter(
+                papel=Papel.ORGANIZADOR,
+                ativo=True,
+            ).values_list('evento_id', flat=True))
+        ).values_list('id', flat=True)
+        return queryset.filter(
+            Q(evento_id__in=eventos_gerenciados)
+            | (
+                Q(evento__visibilidade=VisibilidadeEvento.PUBLICO)
+                & ~Q(evento__status__in=[StatusEvento.RASCUNHO, StatusEvento.CONFIGURACAO])
+            )
+        )
+
+    return queryset.filter(evento__visibilidade=VisibilidadeEvento.PUBLICO).exclude(
+        evento__status__in=[StatusEvento.RASCUNHO, StatusEvento.CONFIGURACAO]
+    )
 
 
 class EventoViewSet(viewsets.ModelViewSet):
@@ -217,14 +243,45 @@ class EquipeOrganizadoraViewSet(viewsets.ModelViewSet):
     permission_classes = [IsEventoSubResourceOrganizadorOrReadOnly]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = _filtrar_subrecursos_visiveis(super().get_queryset(), self.request.user)
         evento_id = self.request.query_params.get('evento_id')
         if evento_id:
             qs = qs.filter(evento_id=evento_id)
         return qs
+
+    def perform_create(self, serializer):
+        evento = serializer.validated_data.get('evento')
+        if evento is None:
+            raise ValidationError({'evento': _('Informe o evento.')})
+        if not EventoService.usuario_pode_gerenciar_evento(self.request.user, evento):
+            raise DRFPermissionDenied(_('Apenas organizadores do evento podem gerenciar sua equipe.'))
+        serializer.save()
+
+    def perform_update(self, serializer):
+        evento = serializer.validated_data.get('evento', serializer.instance.evento)
+        if not EventoService.usuario_pode_gerenciar_evento(self.request.user, evento):
+            raise DRFPermissionDenied(_('Apenas organizadores do evento podem gerenciar sua equipe.'))
+        serializer.save()
 
 
 class RegraSubmissaoViewSet(viewsets.ModelViewSet):
     queryset = RegraSubmissao.objects.all()
     serializer_class = RegraSubmissaoSerializer
     permission_classes = [IsEventoSubResourceOrganizadorOrReadOnly]
+
+    def get_queryset(self):
+        return _filtrar_subrecursos_visiveis(super().get_queryset(), self.request.user)
+
+    def perform_create(self, serializer):
+        evento = serializer.validated_data.get('evento')
+        if evento is None:
+            raise ValidationError({'evento': _('Informe o evento.')})
+        if not EventoService.usuario_pode_gerenciar_evento(self.request.user, evento):
+            raise DRFPermissionDenied(_('Apenas organizadores do evento podem gerenciar as regras de submissão.'))
+        serializer.save()
+
+    def perform_update(self, serializer):
+        evento = serializer.validated_data.get('evento', serializer.instance.evento)
+        if not EventoService.usuario_pode_gerenciar_evento(self.request.user, evento):
+            raise DRFPermissionDenied(_('Apenas organizadores do evento podem gerenciar as regras de submissão.'))
+        serializer.save()

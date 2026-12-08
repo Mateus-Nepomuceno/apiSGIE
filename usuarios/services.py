@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Union
 from django.conf import settings
 from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
@@ -92,7 +93,11 @@ class UsuarioService:
                 fail_silently=False,
             )
         except Exception as exc:
-            logger.warning('Falha no envio de e-mail de recuperação para %s: %s', usuario.email, exc)
+            logger.exception('Falha no envio de e-mail de recuperação para %s: %s', usuario.email, exc)
+            raise DRFValidationError(
+                _('Não foi possível enviar o e-mail de recuperação no momento. Tente novamente mais tarde.'),
+                code='erro_envio_email',
+            ) from exc
 
         return True
 
@@ -169,7 +174,7 @@ class UsuarioService:
     def obter_dados_cadastrais(usuario_id: Union[int, str, Any]) -> Optional[Dict[str, Any]]:
         """
         Contrato público de fornecimento de dados para outros módulos (RN06).
-        Consumido por Gestão de Eventos, Inscrições, Certificados e Financeiro.
+        Consumido por Gestão de Eventos, Inscrições e Financeiro.
         """
         try:
             usuario = Usuario.objects.filter(pk=usuario_id, is_active=True).first()
